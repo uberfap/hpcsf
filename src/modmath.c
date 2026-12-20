@@ -6,7 +6,7 @@
 /* --------------------------------------------------------------------------
  * Prime sieve (odd-only bitset)
  * -------------------------------------------------------------------------- */
-bool primes_init(PrimeTable *pt, uint32_t limit) {
+bool hpcsf_primes_init(hpcsf_prime_table *pt, uint32_t limit) {
     memset(pt, 0, sizeof(*pt));
     if (limit < 2) return true;
     pt->limit = limit;
@@ -47,7 +47,7 @@ bool primes_init(PrimeTable *pt, uint32_t limit) {
     return true;
 }
 
-void primes_free(PrimeTable *pt) {
+void hpcsf_primes_free(hpcsf_prime_table *pt) {
     free(pt->primes);
     memset(pt, 0, sizeof(*pt));
 }
@@ -55,33 +55,33 @@ void primes_free(PrimeTable *pt) {
 /* --------------------------------------------------------------------------
  * 64-bit modular arithmetic
  * -------------------------------------------------------------------------- */
-uint64_t powmod_u64(uint64_t base, uint64_t exp, uint64_t m) {
+uint64_t hpcsf_u64_powmod(uint64_t base, uint64_t exp, uint64_t m) {
     if (m == 1) return 0;
     base %= m;
     if (m & 1ULL) {
-        Mont64 ctx;
-        mont64_init(&ctx, m);
-        return mont64_from(&ctx, mont64_pow(&ctx, mont64_to(&ctx, base), exp));
+        hpcsf_mont64 ctx;
+        hpcsf_mont64_init(&ctx, m);
+        return hpcsf_mont64_from(&ctx, hpcsf_mont64_pow(&ctx, hpcsf_mont64_to(&ctx, base), exp));
     }
     uint64_t res = 1;
     while (exp) {
-        if (exp & 1ULL) res = mulmod_u64(res, base, m);
+        if (exp & 1ULL) res = hpcsf_u64_mulmod(res, base, m);
         exp >>= 1;
-        if (exp) base = mulmod_u64(base, base, m);
+        if (exp) base = hpcsf_u64_mulmod(base, base, m);
     }
     return res;
 }
 
-int legendre_u64(uint64_t a, uint64_t p) {
+int hpcsf_u64_legendre(uint64_t a, uint64_t p) {
     a %= p;
     if (a == 0) return 0;
-    uint64_t r = powmod_u64(a, (p - 1) >> 1, p);
+    uint64_t r = hpcsf_u64_powmod(a, (p - 1) >> 1, p);
     if (r == 1) return 1;
     if (r == p - 1) return -1;
     return 0;
 }
 
-int jacobi_u64(uint64_t a, uint64_t n) {
+int hpcsf_u64_jacobi(uint64_t a, uint64_t n) {
     if (n == 0 || (n & 1ULL) == 0) return 0;
     a %= n;
     int t = 1;
@@ -98,18 +98,18 @@ int jacobi_u64(uint64_t a, uint64_t n) {
     return (n == 1) ? t : 0;
 }
 
-uint64_t tonelli_shanks_u64(uint64_t n, uint64_t p) {
+uint64_t hpcsf_u64_tonelli_shanks(uint64_t n, uint64_t p) {
     n %= p;
     if (n == 0) return 0;
     if (p == 2) return n;
     if ((p & 3ULL) == 3) {
-        return powmod_u64(n, (p + 1) >> 2, p);
+        return hpcsf_u64_powmod(n, (p + 1) >> 2, p);
     }
     if ((p & 7ULL) == 5) {
-        uint64_t v = powmod_u64(mulmod_u64(2, n, p), (p - 5) >> 3, p);
-        uint64_t i = mulmod_u64(mulmod_u64(2, n, p), mulmod_u64(v, v, p), p);
+        uint64_t v = hpcsf_u64_powmod(hpcsf_u64_mulmod(2, n, p), (p - 5) >> 3, p);
+        uint64_t i = hpcsf_u64_mulmod(hpcsf_u64_mulmod(2, n, p), hpcsf_u64_mulmod(v, v, p), p);
         uint64_t im1 = (i == 0) ? (p - 1) : (i - 1);
-        return mulmod_u64(mulmod_u64(n, v, p), im1, p);
+        return hpcsf_u64_mulmod(hpcsf_u64_mulmod(n, v, p), im1, p);
     }
 
     /* General Tonelli-Shanks */
@@ -120,30 +120,30 @@ uint64_t tonelli_shanks_u64(uint64_t n, uint64_t p) {
         s++;
     }
     uint64_t z = 2;
-    while (legendre_u64(z, p) != -1) z++;
+    while (hpcsf_u64_legendre(z, p) != -1) z++;
 
     uint64_t m = s;
-    uint64_t c = powmod_u64(z, q, p);
-    uint64_t t = powmod_u64(n, q, p);
-    uint64_t r = powmod_u64(n, (q + 1) >> 1, p);
+    uint64_t c = hpcsf_u64_powmod(z, q, p);
+    uint64_t t = hpcsf_u64_powmod(n, q, p);
+    uint64_t r = hpcsf_u64_powmod(n, (q + 1) >> 1, p);
 
     while (t != 1) {
         if (t == 0) return 0;
         uint64_t tt = t;
         uint64_t i = 0;
         while (tt != 1) {
-            tt = mulmod_u64(tt, tt, p);
+            tt = hpcsf_u64_mulmod(tt, tt, p);
             i++;
             if (i == m) return 0;
         }
         uint64_t b = c;
         for (uint64_t k = 0; k < m - i - 1; k++) {
-            b = mulmod_u64(b, b, p);
+            b = hpcsf_u64_mulmod(b, b, p);
         }
         m = i;
-        c = mulmod_u64(b, b, p);
-        t = mulmod_u64(t, c, p);
-        r = mulmod_u64(r, b, p);
+        c = hpcsf_u64_mulmod(b, b, p);
+        t = hpcsf_u64_mulmod(t, c, p);
+        r = hpcsf_u64_mulmod(r, b, p);
     }
     return r;
 }
@@ -151,7 +151,7 @@ uint64_t tonelli_shanks_u64(uint64_t n, uint64_t p) {
 /* --------------------------------------------------------------------------
  * Primality testing
  * -------------------------------------------------------------------------- */
-bool is_prime_u64(uint64_t n) {
+bool hpcsf_u64_is_prime(uint64_t n) {
     if (n < 2) return false;
     static const uint32_t small_primes[] = {2,3,5,7,11,13,17,19,23,29,31,37};
     for (size_t i = 0; i < sizeof(small_primes)/sizeof(small_primes[0]); i++) {
@@ -164,8 +164,8 @@ bool is_prime_u64(uint64_t n) {
     _BitScanForward64(&s, d);
     d >>= s;
 
-    Mont64 ctx;
-    mont64_init(&ctx, n);
+    hpcsf_mont64 ctx;
+    hpcsf_mont64_init(&ctx, n);
     uint64_t one_m = ctx.one;
     uint64_t neg_one_m = n - one_m;
 
@@ -176,11 +176,11 @@ bool is_prime_u64(uint64_t n) {
     for (size_t i = 0; i < sizeof(bases)/sizeof(bases[0]); i++) {
         uint64_t a = bases[i] % n;
         if (a == 0) continue;
-        uint64_t x = mont64_pow(&ctx, mont64_to(&ctx, a), d);
+        uint64_t x = hpcsf_mont64_pow(&ctx, hpcsf_mont64_to(&ctx, a), d);
         if (x == one_m || x == neg_one_m) continue;
         bool composite = true;
         for (unsigned long r = 1; r < s; r++) {
-            x = mont64_mul(&ctx, x, x);
+            x = hpcsf_mont64_mul(&ctx, x, x);
             if (x == neg_one_m) { composite = false; break; }
         }
         if (composite) return false;
@@ -188,9 +188,9 @@ bool is_prime_u64(uint64_t n) {
     return true;
 }
 
-bool bg_is_prime(const BigInt *n, int mr_rounds) {
-    if (bg_fits_u64(n)) return is_prime_u64(bg_to_u64(n));
-    if (bg_is_even(n)) return false;
+bool hpcsf_is_prime(const hpcsf_value *n, int mr_rounds) {
+    if (hpcsf_fits_u64(n)) return hpcsf_u64_is_prime(hpcsf_to_u64(n));
+    if (hpcsf_is_even(n)) return false;
 
     /* Fast small prime divisibility filter */
     static const uint32_t small_p[] = {
@@ -198,41 +198,41 @@ bool bg_is_prime(const BigInt *n, int mr_rounds) {
         101,103,107,109,113,127,131,137,139,149,151,157,163,167,173,179,181,191,193,197,199
     };
     for (size_t i = 0; i < sizeof(small_p)/sizeof(small_p[0]); i++) {
-        if (bg_mod_u64(n, small_p[i]) == 0) return false;
+        if (hpcsf_mod_u64(n, small_p[i]) == 0) return false;
     }
 
     if (mr_rounds < 10) mr_rounds = 10;
 
-    BigInt nm1, d;
-    bg_sub_u64(&nm1, n, 1);
-    int s = bg_ctz(&nm1);
-    bg_shr(&d, &nm1, s);
+    hpcsf_value nm1, d;
+    hpcsf_sub_u64(&nm1, n, 1);
+    int s = hpcsf_ctz(&nm1);
+    hpcsf_shr(&d, &nm1, s);
 
-    MontCtx ctx;
-    mont_init(&ctx, n);
-    BigInt neg_one_m;
-    bg_sub(&neg_one_m, n, &ctx.one);
+    hpcsf_mont_ctx ctx;
+    hpcsf_mont_init(&ctx, n);
+    hpcsf_value neg_one_m;
+    hpcsf_sub(&neg_one_m, n, &ctx.one);
 
-    RngState rng;
-    rng_seed(&rng, 0x9E3779B97F4A7C15ULL ^ n->d[0]);
+    hpcsf_rng rng;
+    hpcsf_rng_seed(&rng, 0x9E3779B97F4A7C15ULL ^ n->d[0]);
 
     static const uint64_t det_bases[] = {2,3,5,7,11,13,17,19,23,29,31,37};
     for (int i = 0; i < mr_rounds; i++) {
-        BigInt a, a_m, x;
+        hpcsf_value a, a_m, x;
         if (i < (int)(sizeof(det_bases)/sizeof(det_bases[0]))) {
-            bg_set_u64(&a, det_bases[i]);
+            hpcsf_set_u64(&a, det_bases[i]);
         } else {
-            uint64_t av = rng_range(&rng, 41, UINT64_MAX - 1);
-            bg_set_u64(&a, av);
+            uint64_t av = hpcsf_rng_range(&rng, 41, UINT64_MAX - 1);
+            hpcsf_set_u64(&a, av);
         }
-        mont_to(&ctx, &a_m, &a);
-        mont_pow(&ctx, &x, &a_m, &d);
-        if (bg_cmp(&x, &ctx.one) == 0 || bg_cmp(&x, &neg_one_m) == 0) continue;
+        hpcsf_mont_to(&ctx, &a_m, &a);
+        hpcsf_mont_pow(&ctx, &x, &a_m, &d);
+        if (hpcsf_cmp(&x, &ctx.one) == 0 || hpcsf_cmp(&x, &neg_one_m) == 0) continue;
         bool composite = true;
         for (int r = 1; r < s; r++) {
-            mont_sqr(&ctx, &x, &x);
-            if (bg_cmp(&x, &neg_one_m) == 0) { composite = false; break; }
-            if (bg_cmp(&x, &ctx.one) == 0) return false;
+            hpcsf_mont_sqr(&ctx, &x, &x);
+            if (hpcsf_cmp(&x, &neg_one_m) == 0) { composite = false; break; }
+            if (hpcsf_cmp(&x, &ctx.one) == 0) return false;
         }
         if (composite) return false;
     }
@@ -242,43 +242,43 @@ bool bg_is_prime(const BigInt *n, int mr_rounds) {
 /* --------------------------------------------------------------------------
  * PRNG (xoshiro256**)
  * -------------------------------------------------------------------------- */
-static uint64_t splitmix64(uint64_t *x) {
+static uint64_t _hpcsf_splitmix64(uint64_t *x) {
     uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
 
-static inline uint64_t rotl64(uint64_t x, int k) {
+static inline uint64_t _hpcsf_rotl64(uint64_t x, int k) {
     return (x << k) | (x >> (64 - k));
 }
 
-void rng_seed(RngState *r, uint64_t seed) {
+void hpcsf_rng_seed(hpcsf_rng *r, uint64_t seed) {
     uint64_t sm = seed;
-    r->s[0] = splitmix64(&sm);
-    r->s[1] = splitmix64(&sm);
-    r->s[2] = splitmix64(&sm);
-    r->s[3] = splitmix64(&sm);
+    r->s[0] = _hpcsf_splitmix64(&sm);
+    r->s[1] = _hpcsf_splitmix64(&sm);
+    r->s[2] = _hpcsf_splitmix64(&sm);
+    r->s[3] = _hpcsf_splitmix64(&sm);
 }
 
-uint64_t rng_next(RngState *r) {
+uint64_t hpcsf_rng_next(hpcsf_rng *r) {
     uint64_t *s = r->s;
-    const uint64_t result = rotl64(s[1] * 5ULL, 7) * 9ULL;
+    const uint64_t result = _hpcsf_rotl64(s[1] * 5ULL, 7) * 9ULL;
     const uint64_t t = s[1] << 17;
     s[2] ^= s[0];
     s[3] ^= s[1];
     s[1] ^= s[2];
     s[0] ^= s[3];
     s[2] ^= t;
-    s[3] = rotl64(s[3], 45);
+    s[3] = _hpcsf_rotl64(s[3], 45);
     return result;
 }
 
-uint64_t rng_range(RngState *r, uint64_t lo, uint64_t hi_excl) {
+uint64_t hpcsf_rng_range(hpcsf_rng *r, uint64_t lo, uint64_t hi_excl) {
     if (hi_excl <= lo) return lo;
     uint64_t span = hi_excl - lo;
     uint64_t hi, lo_p;
-    lo_p = _umul128(rng_next(r), span, &hi);
+    lo_p = _umul128(hpcsf_rng_next(r), span, &hi);
     (void)lo_p;
     return lo + hi;
 }
@@ -286,7 +286,7 @@ uint64_t rng_range(RngState *r, uint64_t lo, uint64_t hi_excl) {
 /* --------------------------------------------------------------------------
  * High-resolution monotonic clock
  * -------------------------------------------------------------------------- */
-double pf_now_sec(void) {
+double hpcsf_now_sec(void) {
     static LARGE_INTEGER freq = {0};
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER now;

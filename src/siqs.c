@@ -7,49 +7,49 @@
 #include <windows.h>
 
 /* --------------------------------------------------------------------------
- * Signed BigInt helper for SIQS polynomial coefficient b
+ * Signed hpcsf_value helper for SIQS polynomial coefficient b
  * -------------------------------------------------------------------------- */
 typedef struct {
-    BigInt abs;
+    hpcsf_value abs;
     bool neg;
 } SBig;
 
-static void sbig_zero(SBig *x) { bg_zero(&x->abs); x->neg = false; }
+static void _hpcsf_sbig_zero(SBig *x) { hpcsf_zero(&x->abs); x->neg = false; }
 
-static void sbig_add_bg(SBig *out, const SBig *a, const BigInt *b, bool b_neg) {
-    if (bg_is_zero(b)) { *out = *a; return; }
-    if (bg_is_zero(&a->abs)) { bg_copy(&out->abs, b); out->neg = b_neg; return; }
+static void _hpcsf_sbig_add_value(SBig *out, const SBig *a, const hpcsf_value *b, bool b_neg) {
+    if (hpcsf_is_zero(b)) { *out = *a; return; }
+    if (hpcsf_is_zero(&a->abs)) { hpcsf_copy(&out->abs, b); out->neg = b_neg; return; }
     if (a->neg == b_neg) {
-        bg_add(&out->abs, &a->abs, b);
+        hpcsf_add(&out->abs, &a->abs, b);
         out->neg = a->neg;
     } else {
-        int c = bg_cmp(&a->abs, b);
+        int c = hpcsf_cmp(&a->abs, b);
         if (c == 0) {
-            sbig_zero(out);
+            _hpcsf_sbig_zero(out);
         } else if (c > 0) {
-            bg_sub(&out->abs, &a->abs, b);
+            hpcsf_sub(&out->abs, &a->abs, b);
             out->neg = a->neg;
         } else {
-            bg_sub(&out->abs, b, &a->abs);
+            hpcsf_sub(&out->abs, b, &a->abs);
             out->neg = b_neg;
         }
     }
 }
 
 /* Computes (a * x + b) mod N where x is signed int64_t */
-static void eval_ax_plus_b_mod(BigInt *out, const BigInt *a, const SBig *b,
-                               int64_t x, const BigInt *n) {
-    BigInt ax;
+static void _hpcsf_eval_ax_plus_b_mod(hpcsf_value *out, const hpcsf_value *a, const SBig *b,
+                               int64_t x, const hpcsf_value *n) {
+    hpcsf_value ax;
     bool ax_neg = (x < 0);
     uint64_t xu = ax_neg ? (uint64_t)(-(x + 1)) + 1ULL : (uint64_t)x;
-    bg_mul_u64(&ax, a, xu);
-    BigInt ax_m, b_m;
-    bg_mod(&ax_m, &ax, n);
-    bg_mod(&b_m, &b->abs, n);
+    hpcsf_mul_u64(&ax, a, xu);
+    hpcsf_value ax_m, b_m;
+    hpcsf_mod(&ax_m, &ax, n);
+    hpcsf_mod(&b_m, &b->abs, n);
 
-    if (ax_neg && !bg_is_zero(&ax_m)) bg_sub(&ax_m, n, &ax_m);
-    if (b->neg && !bg_is_zero(&b_m)) bg_sub(&b_m, n, &b_m);
-    bg_addmod(out, &ax_m, &b_m, n);
+    if (ax_neg && !hpcsf_is_zero(&ax_m)) hpcsf_sub(&ax_m, n, &ax_m);
+    if (b->neg && !hpcsf_is_zero(&b_m)) hpcsf_sub(&b_m, n, &b_m);
+    hpcsf_addmod(out, &ax_m, &b_m, n);
 }
 
 /* --------------------------------------------------------------------------
@@ -71,7 +71,7 @@ typedef struct {
  * For a combined partial relation, we store its combined x_val mod N, combined exponents,
  * and the list of paired large primes (usually 1, meaning L^2). */
 typedef struct {
-    BigInt x_mod_n;
+    hpcsf_value x_mod_n;
     bool neg;
     uint32_t n_pairs;
     ExpPair *pairs;
@@ -80,7 +80,7 @@ typedef struct {
 } FullRel;
 
 typedef struct {
-    BigInt x_mod_n;
+    hpcsf_value x_mod_n;
     bool neg;
     uint32_t n_pairs;
     ExpPair *pairs;
@@ -90,8 +90,8 @@ typedef struct {
 
 /* Factor base + parameters shared read-only across workers */
 typedef struct {
-    BigInt n;
-    BigInt kn;
+    hpcsf_value n;
+    hpcsf_value kn;
     uint32_t k;
     FbEntry *fb;
     uint32_t fb_size;       /* index 0 is prime 2 if included; actual odd primes start at 1 */
@@ -130,7 +130,7 @@ typedef struct {
 /* --------------------------------------------------------------------------
  * Knuth-Schroeppel multiplier selection
  * -------------------------------------------------------------------------- */
-static uint32_t choose_multiplier(const BigInt *n, const PrimeTable *pt) {
+static uint32_t _hpcsf_choose_multiplier(const hpcsf_value *n, const hpcsf_prime_table *pt) {
     static const uint32_t cands[] = {
         1, 2, 3, 5, 6, 7, 10, 11, 13, 14, 15, 17, 19, 21, 22, 23,
         26, 29, 30, 31, 33, 34, 35, 37, 38, 39, 41, 43, 46, 47, 51,
@@ -150,11 +150,11 @@ static uint32_t choose_multiplier(const BigInt *n, const PrimeTable *pt) {
 
         for (size_t i = 1; i < pt->count && pt->primes[i] <= 250; i++) {
             uint32_t p = pt->primes[i];
-            uint64_t np = bg_mod_u64(n, p);
+            uint64_t np = hpcsf_mod_u64(n, p);
             uint64_t knp = (np * (uint64_t)k) % p;
             if (knp == 0) {
                 score += log((double)p) / (double)p;
-            } else if (legendre_u64(knp, p) == 1) {
+            } else if (hpcsf_u64_legendre(knp, p) == 1) {
                 score += (2.0 * log((double)p)) / (double)(p - 1);
             }
         }
@@ -169,7 +169,7 @@ static uint32_t choose_multiplier(const BigInt *n, const PrimeTable *pt) {
 /* --------------------------------------------------------------------------
  * Auto-tuned SIQS parameters based on decimal digits of kN
  * -------------------------------------------------------------------------- */
-static void tune_siqs_params(int bits, uint32_t *fb_bound, uint32_t *sieve_half,
+static void _hpcsf_tune_siqs_params(int bits, uint32_t *fb_bound, uint32_t *sieve_half,
                              uint32_t *s_out, uint32_t *lp_mult, double *fudge) {
     /* Approximate decimal digits = bits * 0.30103 */
     double d = bits * 0.30103;
@@ -201,7 +201,7 @@ static void tune_siqs_params(int bits, uint32_t *fb_bound, uint32_t *sieve_half,
 /* --------------------------------------------------------------------------
  * Merging sparse exponent vectors (sorted by fb_idx)
  * -------------------------------------------------------------------------- */
-static uint32_t merge_exps(ExpPair *dst,
+static uint32_t _hpcsf_merge_exps(ExpPair *dst,
                            const ExpPair *a, uint32_t na,
                            const ExpPair *b, uint32_t nb) {
     uint32_t i = 0, j = 0, k = 0;
@@ -222,7 +222,7 @@ static uint32_t merge_exps(ExpPair *dst,
     return k;
 }
 
-static void add_full_rel_locked(SiqsCollector *col, const BigInt *x_mod_n, bool neg,
+static void _hpcsf_add_full_rel_locked(SiqsCollector *col, const hpcsf_value *x_mod_n, bool neg,
                                 const ExpPair *pairs, uint32_t npairs, uint64_t paired_lp) {
     if (col->num_full >= col->ctx->target_rels) {
         InterlockedExchange(&col->stop, 1);
@@ -236,7 +236,7 @@ static void add_full_rel_locked(SiqsCollector *col, const BigInt *x_mod_n, bool 
         col->cap_full = new_cap;
     }
     FullRel *r = &col->full_rels[col->num_full++];
-    bg_copy(&r->x_mod_n, x_mod_n);
+    hpcsf_copy(&r->x_mod_n, x_mod_n);
     r->neg = neg;
     r->n_pairs = npairs;
     r->pairs = (ExpPair *)malloc((size_t)npairs * sizeof(ExpPair));
@@ -254,7 +254,7 @@ static void add_full_rel_locked(SiqsCollector *col, const BigInt *x_mod_n, bool 
     }
 }
 
-static uint64_t hash_u64(uint64_t x) {
+static uint64_t _hpcsf_hash_u64(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
     x ^= x >> 27;
@@ -263,30 +263,30 @@ static uint64_t hash_u64(uint64_t x) {
     return x;
 }
 
-static void submit_relation(SiqsCollector *col, const BigInt *x_mod_n, bool neg,
+static void _hpcsf_submit_relation(SiqsCollector *col, const hpcsf_value *x_mod_n, bool neg,
                             const ExpPair *pairs, uint32_t npairs, uint64_t lp) {
     if (InterlockedCompareExchange(&col->stop, 0, 0)) return;
     EnterCriticalSection(&col->lock);
     if (!col->stop) {
         if (lp == 1) {
-            add_full_rel_locked(col, x_mod_n, neg, pairs, npairs, 1);
+            _hpcsf_add_full_rel_locked(col, x_mod_n, neg, pairs, npairs, 1);
         } else {
             /* Single large prime lookup / pairing */
-            uint32_t bkt = (uint32_t)(hash_u64(lp) & col->lp_bucket_mask);
+            uint32_t bkt = (uint32_t)(_hpcsf_hash_u64(lp) & col->lp_bucket_mask);
             uint64_t idx = col->lp_buckets[bkt];
             bool paired = false;
             while (idx != UINT64_MAX) {
                 PartialRel *pr = &col->partials[idx];
                 if (pr->lp == lp) {
-                    BigInt combined_x;
-                    bg_mulmod(&combined_x, &pr->x_mod_n, x_mod_n, &col->ctx->n);
+                    hpcsf_value combined_x;
+                    hpcsf_mulmod(&combined_x, &pr->x_mod_n, x_mod_n, &col->ctx->n);
                     /* Skip trivial duplicate relations (same X mod N) */
-                    if (bg_cmp(&pr->x_mod_n, x_mod_n) != 0) {
+                    if (hpcsf_cmp(&pr->x_mod_n, x_mod_n) != 0) {
                         uint32_t max_p = pr->n_pairs + npairs;
                         ExpPair *merged = (ExpPair *)malloc((size_t)(max_p + 1) * sizeof(ExpPair));
                         if (merged) {
-                            uint32_t mn = merge_exps(merged, pr->pairs, pr->n_pairs, pairs, npairs);
-                            add_full_rel_locked(col, &combined_x, (bool)(pr->neg ^ neg), merged, mn, lp);
+                            uint32_t mn = _hpcsf_merge_exps(merged, pr->pairs, pr->n_pairs, pairs, npairs);
+                            _hpcsf_add_full_rel_locked(col, &combined_x, (bool)(pr->neg ^ neg), merged, mn, lp);
                             free(merged);
                         }
                     }
@@ -304,7 +304,7 @@ static void submit_relation(SiqsCollector *col, const BigInt *x_mod_n, bool neg,
                 if (col->num_part < col->cap_part) {
                     uint32_t pidx = col->num_part++;
                     PartialRel *pr = &col->partials[pidx];
-                    bg_copy(&pr->x_mod_n, x_mod_n);
+                    hpcsf_copy(&pr->x_mod_n, x_mod_n);
                     pr->neg = neg;
                     pr->n_pairs = npairs;
                     pr->pairs = (ExpPair *)malloc((size_t)npairs * sizeof(ExpPair));
@@ -322,8 +322,8 @@ static void submit_relation(SiqsCollector *col, const BigInt *x_mod_n, bool neg,
 /* --------------------------------------------------------------------------
  * Trial divide candidate Q(x) = a*x^2 + 2*b*x + c
  * -------------------------------------------------------------------------- */
-static void check_candidate(SiqsCollector *col,
-                            const BigInt *a, const SBig *b, const SBig *c,
+static void _hpcsf_check_candidate(SiqsCollector *col,
+                            const hpcsf_value *a, const SBig *b, const SBig *c,
                             const uint32_t *a_fb_idx, uint32_t s,
                             int64_t x) {
     const SiqsCtx *ctx = col->ctx;
@@ -331,24 +331,24 @@ static void check_candidate(SiqsCollector *col,
     uint64_t xu = (x < 0) ? (uint64_t)(-(x + 1)) + 1ULL : (uint64_t)x;
     bool x_neg = (x < 0);
 
-    BigInt ax, ax2, b2, b2x;
-    bg_mul_u64(&ax, a, xu);
-    bg_mul_u64(&ax2, &ax, xu);
+    hpcsf_value ax, ax2, b2, b2x;
+    hpcsf_mul_u64(&ax, a, xu);
+    hpcsf_mul_u64(&ax2, &ax, xu);
 
     SBig q;
-    bg_copy(&q.abs, &ax2);
+    hpcsf_copy(&q.abs, &ax2);
     q.neg = false;
 
-    bg_shl(&b2, &b->abs, 1);
-    bg_mul_u64(&b2x, &b2, xu);
-    bool t2_neg = (b->neg != x_neg) && !bg_is_zero(&b2x);
-    sbig_add_bg(&q, &q, &b2x, t2_neg);
-    sbig_add_bg(&q, &q, &c->abs, c->neg);
+    hpcsf_shl(&b2, &b->abs, 1);
+    hpcsf_mul_u64(&b2x, &b2, xu);
+    bool t2_neg = (b->neg != x_neg) && !hpcsf_is_zero(&b2x);
+    _hpcsf_sbig_add_value(&q, &q, &b2x, t2_neg);
+    _hpcsf_sbig_add_value(&q, &q, &c->abs, c->neg);
 
-    if (bg_is_zero(&q.abs)) return;
+    if (hpcsf_is_zero(&q.abs)) return;
     bool q_neg = q.neg;
-    BigInt rem;
-    bg_copy(&rem, &q.abs);
+    hpcsf_value rem;
+    hpcsf_copy(&rem, &q.abs);
 
     ExpPair pairs[512];
     uint32_t np = 0;
@@ -363,9 +363,9 @@ static void check_candidate(SiqsCollector *col,
     /* Factor out prime 2 if at fb[0] */
     uint32_t fb_start = 0;
     if (ctx->fb_size > 0 && ctx->fb[0].p == 2) {
-        int tz = bg_ctz(&rem);
+        int tz = hpcsf_ctz(&rem);
         if (tz > 0) {
-            bg_shr(&rem, &rem, tz);
+            hpcsf_shr(&rem, &rem, tz);
             if (np < 510) {
                 pairs[np].fb_idx = 0;
                 pairs[np].exp = (uint16_t)tz;
@@ -378,12 +378,12 @@ static void check_candidate(SiqsCollector *col,
     /* Trial divide by factor base primes */
     for (uint32_t i = fb_start; i < ctx->fb_size; i++) {
         uint32_t p = ctx->fb[i].p;
-        if (bg_mod_u64(&rem, p) == 0) {
+        if (hpcsf_mod_u64(&rem, p) == 0) {
             uint16_t e = 0;
             do {
-                bg_div_u64(&rem, &rem, p);
+                hpcsf_div_u64(&rem, &rem, p);
                 e++;
-            } while (bg_mod_u64(&rem, p) == 0);
+            } while (hpcsf_mod_u64(&rem, p) == 0);
             if (np < 510) {
                 pairs[np].fb_idx = i;
                 pairs[np].exp = e;
@@ -391,14 +391,14 @@ static void check_candidate(SiqsCollector *col,
             } else {
                 return;
             }
-            if (bg_is_one(&rem)) break;
+            if (hpcsf_is_one(&rem)) break;
         }
     }
 
     uint64_t lp = 1;
-    if (!bg_is_one(&rem)) {
-        if (!bg_fits_u64(&rem)) return;
-        uint64_t rv = bg_to_u64(&rem);
+    if (!hpcsf_is_one(&rem)) {
+        if (!hpcsf_fits_u64(&rem)) return;
+        uint64_t rv = hpcsf_to_u64(&rem);
         if (rv > ctx->lp_bound) return;
         lp = rv;
     }
@@ -423,15 +423,15 @@ static void check_candidate(SiqsCollector *col,
         }
     }
 
-    BigInt x_mod_n;
-    eval_ax_plus_b_mod(&x_mod_n, a, b, x, &ctx->n);
-    submit_relation(col, &x_mod_n, q_neg, pairs, out_n, lp);
+    hpcsf_value x_mod_n;
+    _hpcsf_eval_ax_plus_b_mod(&x_mod_n, a, b, x, &ctx->n);
+    _hpcsf_submit_relation(col, &x_mod_n, q_neg, pairs, out_n, lp);
 }
 
 /* --------------------------------------------------------------------------
  * Worker thread: generate 'a' polynomials, Gray-code switch 'b', AVX2 sieve
  * -------------------------------------------------------------------------- */
-static DWORD WINAPI siqs_worker(LPVOID arg) {
+static DWORD WINAPI _hpcsf_siqs_worker(LPVOID arg) {
     SiqsCollector *col = (SiqsCollector *)arg;
     const SiqsCtx *ctx = col->ctx;
     const uint32_t fb_size = ctx->fb_size;
@@ -440,8 +440,8 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
     const uint32_t s = ctx->s;
 
     LONG my_id = InterlockedIncrement(&col->next_seed);
-    RngState rng;
-    rng_seed(&rng, 0xA0761D6478BD642FULL ^ ((uint64_t)my_id * 0xE7037ED1A0B428DBULL) ^ ctx->n.d[0]);
+    hpcsf_rng rng;
+    hpcsf_rng_seed(&rng, 0xA0761D6478BD642FULL ^ ((uint64_t)my_id * 0xE7037ED1A0B428DBULL) ^ ctx->n.d[0]);
 
     uint8_t *sieve = (uint8_t *)_aligned_malloc(sieve_len, 32);
     uint8_t *is_a_prime = (uint8_t *)calloc(fb_size, 1);
@@ -450,7 +450,7 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
     uint32_t *ainv  = (uint32_t *)malloc(fb_size * sizeof(uint32_t));
     uint32_t **Bainv2 = (uint32_t **)calloc(s, sizeof(uint32_t *));
     uint32_t *a_fb_idx = (uint32_t *)malloc(s * sizeof(uint32_t));
-    BigInt *B_vec = (BigInt *)malloc(s * sizeof(BigInt));
+    hpcsf_value *B_vec = (hpcsf_value *)malloc(s * sizeof(hpcsf_value));
 
     if (!sieve || !is_a_prime || !soln1 || !soln2 || !ainv || !Bainv2 || !a_fb_idx || !B_vec) {
         goto cleanup;
@@ -466,45 +466,45 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
     __m256i vzero = _mm256_setzero_si256();
 
     while (!InterlockedCompareExchange(&col->stop, 0, 0)) {
-        if (col->deadline_sec > 0.0 && pf_now_sec() >= col->deadline_sec) {
+        if (col->deadline_sec > 0.0 && hpcsf_now_sec() >= col->deadline_sec) {
             InterlockedExchange(&col->stop, 1);
             break;
         }
 
         /* Choose s distinct primes from [a_min_idx, a_max_idx) */
         memset(is_a_prime, 0, fb_size);
-        BigInt a;
-        bg_set_u64(&a, 1);
+        hpcsf_value a;
+        hpcsf_set_u64(&a, 1);
         uint32_t picked = 0;
         int tries = 0;
         while (picked < s && tries < 2000) {
             tries++;
-            uint32_t idx = ctx->a_min_idx + (uint32_t)(rng_next(&rng) % span);
+            uint32_t idx = ctx->a_min_idx + (uint32_t)(hpcsf_rng_next(&rng) % span);
             if (idx >= fb_size) idx = fb_size - 1;
             if (ctx->fb[idx].p == 2 || is_a_prime[idx]) continue;
             is_a_prime[idx] = 1;
             a_fb_idx[picked++] = idx;
-            bg_mul_u64(&a, &a, ctx->fb[idx].p);
+            hpcsf_mul_u64(&a, &a, ctx->fb[idx].p);
         }
         if (picked < s) break;
 
         /* Compute B_j = gamma_j * (a / q_j) for j = 0..s-1 */
         SBig b;
-        sbig_zero(&b);
+        _hpcsf_sbig_zero(&b);
         bool ok_a = true;
         for (uint32_t j = 0; j < s; j++) {
             uint32_t qidx = a_fb_idx[j];
             uint32_t q = ctx->fb[qidx].p;
             uint32_t t = ctx->fb[qidx].root;
-            BigInt aq;
-            bg_div_u64(&aq, &a, q);
-            uint64_t aq_mod = bg_mod_u64(&aq, q);
-            uint64_t inv = modinv_u64(aq_mod, q);
+            hpcsf_value aq;
+            hpcsf_div_u64(&aq, &a, q);
+            uint64_t aq_mod = hpcsf_mod_u64(&aq, q);
+            uint64_t inv = hpcsf_u64_modinv(aq_mod, q);
             if (inv == 0) { ok_a = false; break; }
-            uint64_t gamma = mulmod_u64(t, inv, q);
+            uint64_t gamma = hpcsf_u64_mulmod(t, inv, q);
             if (gamma > q / 2) gamma = q - gamma;
-            bg_mul_u64(&B_vec[j], &aq, gamma);
-            sbig_add_bg(&b, &b, &B_vec[j], false);
+            hpcsf_mul_u64(&B_vec[j], &aq, gamma);
+            _hpcsf_sbig_add_value(&b, &b, &B_vec[j], false);
         }
         if (!ok_a) continue;
 
@@ -518,27 +518,27 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
             }
             uint32_t p = ctx->fb[i].p;
             uint32_t t = ctx->fb[i].root;
-            uint64_t am = bg_mod_u64(&a, p);
-            uint64_t ai = modinv_u64(am, p);
+            uint64_t am = hpcsf_mod_u64(&a, p);
+            uint64_t ai = hpcsf_u64_modinv(am, p);
             ainv[i] = (uint32_t)ai;
 
-            uint64_t bm = bg_mod_u64(&b.abs, p);
+            uint64_t bm = hpcsf_mod_u64(&b.abs, p);
             if (b.neg && bm != 0) bm = p - bm;
 
             uint64_t d1 = (t >= bm) ? (t - bm) : (t + p - bm);
             uint64_t nt = (t == 0) ? 0 : (p - t);
             uint64_t d2 = (nt >= bm) ? (nt - bm) : (nt + p - bm);
 
-            uint64_t r1 = mulmod_u64(d1, ai, p);
-            uint64_t r2 = mulmod_u64(d2, ai, p);
+            uint64_t r1 = hpcsf_u64_mulmod(d1, ai, p);
+            uint64_t r2 = hpcsf_u64_mulmod(d2, ai, p);
             uint64_t Mm = M % p;
             soln1[i] = (uint32_t)((r1 + Mm) % p);
             soln2[i] = (uint32_t)((r2 + Mm) % p);
 
             for (uint32_t j = 0; j < s - 1; j++) {
-                uint64_t bjm = bg_mod_u64(&B_vec[j], p);
+                uint64_t bjm = hpcsf_mod_u64(&B_vec[j], p);
                 uint64_t b2m = (bjm * 2ULL) % p;
-                Bainv2[j][i] = (uint32_t)mulmod_u64(b2m, ai, p);
+                Bainv2[j][i] = (uint32_t)hpcsf_u64_mulmod(b2m, ai, p);
             }
         }
 
@@ -554,9 +554,9 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
                 if (v >= s - 1) break;
                 bool add_pos = (((poly_i >> (v + 1)) & 1u) != 0);
 
-                BigInt twoB;
-                bg_shl(&twoB, &B_vec[v], 1);
-                sbig_add_bg(&b, &b, &twoB, !add_pos);
+                hpcsf_value twoB;
+                hpcsf_shl(&twoB, &B_vec[v], 1);
+                _hpcsf_sbig_add_value(&b, &b, &twoB, !add_pos);
 
                 const uint32_t *delta = Bainv2[v];
                 if (add_pos) {
@@ -585,18 +585,18 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
             }
 
             /* Compute c = (b^2 - kN) / a */
-            BigInt b2;
-            if (!bg_sqr(&b2, &b.abs)) continue;
+            hpcsf_value b2;
+            if (!hpcsf_sqr(&b2, &b.abs)) continue;
             SBig c;
-            if (bg_cmp(&b2, &ctx->kn) >= 0) {
-                BigInt diff;
-                bg_sub(&diff, &b2, &ctx->kn);
-                bg_divmod(&c.abs, NULL, &diff, &a);
+            if (hpcsf_cmp(&b2, &ctx->kn) >= 0) {
+                hpcsf_value diff;
+                hpcsf_sub(&diff, &b2, &ctx->kn);
+                hpcsf_divmod(&c.abs, NULL, &diff, &a);
                 c.neg = false;
             } else {
-                BigInt diff;
-                bg_sub(&diff, &ctx->kn, &b2);
-                bg_divmod(&c.abs, NULL, &diff, &a);
+                hpcsf_value diff;
+                hpcsf_sub(&diff, &ctx->kn, &b2);
+                hpcsf_divmod(&c.abs, NULL, &diff, &a);
                 c.neg = true;
             }
 
@@ -635,7 +635,7 @@ static DWORD WINAPI siqs_worker(LPVOID arg) {
                     _BitScanForward(&bit, mask);
                     mask &= mask - 1u;
                     int64_t x = (int64_t)(pos + bit) - (int64_t)M;
-                    check_candidate(col, &a, &b, &c, a_fb_idx, s, x);
+                    _hpcsf_check_candidate(col, &a, &b, &c, a_fb_idx, s, x);
                 }
             }
         }
@@ -659,7 +659,7 @@ cleanup:
 /* --------------------------------------------------------------------------
  * AVX2 bit-packed GF(2) XOR helper
  * -------------------------------------------------------------------------- */
-static void xor_rows(uint64_t *dst, const uint64_t *src, size_t nwords) {
+static void _hpcsf_xor_rows(uint64_t *dst, const uint64_t *src, size_t nwords) {
     size_t i = 0;
     for (; i + 4 <= nwords; i += 4) {
         __m256i a = _mm256_loadu_si256((const __m256i *)(dst + i));
@@ -674,18 +674,18 @@ static void xor_rows(uint64_t *dst, const uint64_t *src, size_t nwords) {
 /* --------------------------------------------------------------------------
  * Extract factor from a single GF(2) nullspace dependency vector
  * -------------------------------------------------------------------------- */
-static bool try_dependency(BigInt *factor, const SiqsCtx *ctx,
+static bool _hpcsf_try_dependency(hpcsf_value *factor, const SiqsCtx *ctx,
                            const FullRel *rels, uint32_t num_rels,
                            const uint64_t *dep_bits) {
-    const BigInt *n = &ctx->n;
+    const hpcsf_value *n = &ctx->n;
     const uint32_t fb_size = ctx->fb_size;
 
     uint32_t *exp_sum = (uint32_t *)calloc(fb_size, sizeof(uint32_t));
     if (!exp_sum) return false;
 
-    BigInt X, Y;
-    bg_set_u64(&X, 1);
-    bg_set_u64(&Y, 1);
+    hpcsf_value X, Y;
+    hpcsf_set_u64(&X, 1);
+    hpcsf_set_u64(&Y, 1);
     int neg_count = 0;
     uint32_t used = 0;
 
@@ -693,15 +693,15 @@ static bool try_dependency(BigInt *factor, const SiqsCtx *ctx,
         if (!((dep_bits[r >> 6] >> (r & 63)) & 1ULL)) continue;
         used++;
         const FullRel *fr = &rels[r];
-        bg_mulmod(&X, &X, &fr->x_mod_n, n);
+        hpcsf_mulmod(&X, &X, &fr->x_mod_n, n);
         if (fr->neg) neg_count++;
         for (uint32_t j = 0; j < fr->n_pairs; j++) {
             exp_sum[fr->pairs[j].fb_idx] += fr->pairs[j].exp;
         }
         for (uint32_t j = 0; j < fr->n_lps; j++) {
-            BigInt lp_bg;
-            bg_set_u64(&lp_bg, fr->lps[j]);
-            bg_mulmod(&Y, &Y, &lp_bg, n);
+            hpcsf_value lp_bg;
+            hpcsf_set_u64(&lp_bg, fr->lps[j]);
+            hpcsf_mulmod(&Y, &Y, &lp_bg, n);
         }
     }
 
@@ -714,26 +714,26 @@ static bool try_dependency(BigInt *factor, const SiqsCtx *ctx,
         uint32_t e = exp_sum[i];
         if (e == 0) continue;
         if (e & 1u) { free(exp_sum); return false; }
-        BigInt p_bg, pe;
-        bg_set_u64(&p_bg, ctx->fb[i].p);
-        bg_powmod_u64(&pe, &p_bg, (uint64_t)(e >> 1), n);
-        bg_mulmod(&Y, &Y, &pe, n);
+        hpcsf_value p_bg, pe;
+        hpcsf_set_u64(&p_bg, ctx->fb[i].p);
+        hpcsf_powmod_u64(&pe, &p_bg, (uint64_t)(e >> 1), n);
+        hpcsf_mulmod(&Y, &Y, &pe, n);
     }
     free(exp_sum);
 
-    BigInt diff, sum, g;
-    if (bg_cmp(&X, &Y) >= 0) bg_sub(&diff, &X, &Y);
-    else bg_sub(&diff, &Y, &X);
-    bg_gcd(&g, &diff, n);
-    if (bg_cmp_u64(&g, 1) > 0 && bg_cmp(&g, n) < 0) {
-        bg_copy(factor, &g);
+    hpcsf_value diff, sum, g;
+    if (hpcsf_cmp(&X, &Y) >= 0) hpcsf_sub(&diff, &X, &Y);
+    else hpcsf_sub(&diff, &Y, &X);
+    hpcsf_gcd(&g, &diff, n);
+    if (hpcsf_cmp_u64(&g, 1) > 0 && hpcsf_cmp(&g, n) < 0) {
+        hpcsf_copy(factor, &g);
         return true;
     }
 
-    bg_add(&sum, &X, &Y);
-    bg_gcd(&g, &sum, n);
-    if (bg_cmp_u64(&g, 1) > 0 && bg_cmp(&g, n) < 0) {
-        bg_copy(factor, &g);
+    hpcsf_add(&sum, &X, &Y);
+    hpcsf_gcd(&g, &sum, n);
+    if (hpcsf_cmp_u64(&g, 1) > 0 && hpcsf_cmp(&g, n) < 0) {
+        hpcsf_copy(factor, &g);
         return true;
     }
     return false;
@@ -742,29 +742,29 @@ static bool try_dependency(BigInt *factor, const SiqsCtx *ctx,
 /* --------------------------------------------------------------------------
  * Public SIQS entry point
  * -------------------------------------------------------------------------- */
-bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
-                 const SiqsParams *params, SiqsStats *stats_out) {
+bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_prime_table *pt,
+                 const hpcsf_siqs_params *params, hpcsf_siqs_stats *stats_out) {
     if (stats_out) memset(stats_out, 0, sizeof(*stats_out));
-    if (bg_is_even(n)) { bg_set_u64(factor, 2); return true; }
+    if (hpcsf_is_even(n)) { hpcsf_set_u64(factor, 2); return true; }
 
     /* Check perfect square first */
-    BigInt root;
-    if (bg_is_square(&root, n) && bg_cmp_u64(&root, 1) > 0) {
-        bg_copy(factor, &root);
+    hpcsf_value root;
+    if (hpcsf_is_square(&root, n) && hpcsf_cmp_u64(&root, 1) > 0) {
+        hpcsf_copy(factor, &root);
         return true;
     }
 
-    double t_start = pf_now_sec();
+    double t_start = hpcsf_now_sec();
     SiqsCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    bg_copy(&ctx.n, n);
-    ctx.k = choose_multiplier(n, pt);
-    bg_mul_u64(&ctx.kn, n, ctx.k);
+    hpcsf_copy(&ctx.n, n);
+    ctx.k = _hpcsf_choose_multiplier(n, pt);
+    hpcsf_mul_u64(&ctx.kn, n, ctx.k);
 
-    int bits = bg_bitlen(&ctx.kn);
+    int bits = hpcsf_bitlen(&ctx.kn);
     uint32_t fb_bound, lp_mult;
     double fudge;
-    tune_siqs_params(bits, &fb_bound, &ctx.sieve_half, &ctx.s, &lp_mult, &fudge);
+    _hpcsf_tune_siqs_params(bits, &fb_bound, &ctx.sieve_half, &ctx.s, &lp_mult, &fudge);
     if (fb_bound > pt->limit) fb_bound = pt->limit;
 
     /* Build factor base: primes p <= fb_bound where (kN | p) >= 0 */
@@ -782,12 +782,12 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
     for (size_t i = 1; i < pt->count; i++) {
         uint32_t p = pt->primes[i];
         if (p > fb_bound) break;
-        uint64_t rmod = bg_mod_u64(&ctx.kn, p);
+        uint64_t rmod = hpcsf_mod_u64(&ctx.kn, p);
         if (rmod == 0) {
             /* Direct factor check (if p divides N, return immediately!) */
-            if (bg_mod_u64(n, p) == 0 && bg_cmp_u64(n, p) > 0) {
+            if (hpcsf_mod_u64(n, p) == 0 && hpcsf_cmp_u64(n, p) > 0) {
                 free(ctx.fb);
-                bg_set_u64(factor, p);
+                hpcsf_set_u64(factor, p);
                 return true;
             }
             ctx.fb[fb_len].p = p;
@@ -796,8 +796,8 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
             fb_len++;
             continue;
         }
-        if (legendre_u64(rmod, p) == 1) {
-            uint64_t r = tonelli_shanks_u64(rmod, p);
+        if (hpcsf_u64_legendre(rmod, p) == 1) {
+            uint64_t r = hpcsf_u64_tonelli_shanks(rmod, p);
             ctx.fb[fb_len].p = p;
             ctx.fb[fb_len].root = (uint32_t)r;
             ctx.fb[fb_len].logp = (uint8_t)floor(log2((double)p) * ctx.log_scale + 0.5);
@@ -875,23 +875,23 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
     }
     for (uint32_t i = 0; i < nbuckets; i++) col.lp_buckets[i] = UINT64_MAX;
     col.lp_bucket_mask = nbuckets - 1u;
-    col.deadline_sec = (params && params->timeout_sec > 0.0) ? (pf_now_sec() + params->timeout_sec) : 0.0;
+    col.deadline_sec = (params && params->timeout_sec > 0.0) ? (hpcsf_now_sec() + params->timeout_sec) : 0.0;
 
     int nthreads = (params && params->num_threads > 0) ? params->num_threads : 1;
     if (nthreads > 32) nthreads = 32;
 
     if (nthreads == 1) {
-        siqs_worker(&col);
+        _hpcsf_siqs_worker(&col);
     } else {
         HANDLE threads[32];
         for (int i = 0; i < nthreads; i++) {
-            threads[i] = CreateThread(NULL, 0, siqs_worker, &col, 0, NULL);
+            threads[i] = CreateThread(NULL, 0, _hpcsf_siqs_worker, &col, 0, NULL);
         }
         WaitForMultipleObjects((DWORD)nthreads, threads, TRUE, INFINITE);
         for (int i = 0; i < nthreads; i++) CloseHandle(threads[i]);
     }
 
-    double t_sieve_end = pf_now_sec();
+    double t_sieve_end = hpcsf_now_sec();
     if (stats_out) {
         stats_out->multiplier_k = ctx.k;
         stats_out->fb_size = fb_len;
@@ -909,7 +909,7 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
 
     bool found = false;
     if (col.num_full > fb_len + 1) {
-        double t_la = pf_now_sec();
+        double t_la = hpcsf_now_sec();
         uint32_t nrows = col.num_full;
         uint32_t ncols = fb_len + 1; /* col 0 = sign bit */
         size_t mat_words = (ncols + 63u) / 64u;
@@ -952,8 +952,8 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
                     if (r == piv) continue;
                     uint64_t *row = mat + (size_t)r * mat_words;
                     if (row[w] & bit) {
-                        xor_rows(row, prow, mat_words);
-                        xor_rows(hist + (size_t)r * hist_words, phrow, hist_words);
+                        _hpcsf_xor_rows(row, prow, mat_words);
+                        _hpcsf_xor_rows(hist + (size_t)r * hist_words, phrow, hist_words);
                     }
                 }
             }
@@ -961,7 +961,7 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
             /* Test every non-pivot (zero) row dependency */
             for (uint32_t r = 0; r < nrows; r++) {
                 if (is_pivot[r]) continue;
-                if (try_dependency(factor, &ctx, col.full_rels, nrows, hist + (size_t)r * hist_words)) {
+                if (_hpcsf_try_dependency(factor, &ctx, col.full_rels, nrows, hist + (size_t)r * hist_words)) {
                     found = true;
                     break;
                 }
@@ -972,7 +972,7 @@ bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
         free(hist);
         free(mat);
 
-        double t_la_end = pf_now_sec();
+        double t_la_end = hpcsf_now_sec();
         if (stats_out) stats_out->linalg_sec = t_la_end - t_la;
         if (params && params->verbose) {
             printf("[SIQS] GF(2) linear algebra + sqrt done in %.3fs (found=%s)\n",

@@ -1,5 +1,5 @@
-#ifndef PF_MODMATH_H
-#define PF_MODMATH_H
+#ifndef HPCSF_MODMATH_H
+#define HPCSF_MODMATH_H
 
 #include "bigint.h"
 
@@ -12,13 +12,13 @@ typedef struct {
     uint32_t *primes;
     size_t count;
     uint32_t limit;
-} PrimeTable;
+} hpcsf_prime_table;
 
-bool primes_init(PrimeTable *pt, uint32_t limit);
-void primes_free(PrimeTable *pt);
+bool hpcsf_primes_init(hpcsf_prime_table *pt, uint32_t limit);
+void hpcsf_primes_free(hpcsf_prime_table *pt);
 
 /* 64-bit modular helpers */
-static inline uint64_t mulmod_u64(uint64_t a, uint64_t b, uint64_t m) {
+static inline uint64_t hpcsf_u64_mulmod(uint64_t a, uint64_t b, uint64_t m) {
     uint64_t hi, lo, rem;
     if (a >= m) a %= m;
     if (b >= m) b %= m;
@@ -27,30 +27,30 @@ static inline uint64_t mulmod_u64(uint64_t a, uint64_t b, uint64_t m) {
     return rem;
 }
 
-uint64_t powmod_u64(uint64_t base, uint64_t exp, uint64_t m);
-int legendre_u64(uint64_t a, uint64_t p);
-int jacobi_u64(uint64_t a, uint64_t n);
+uint64_t hpcsf_u64_powmod(uint64_t base, uint64_t exp, uint64_t m);
+int hpcsf_u64_legendre(uint64_t a, uint64_t p);
+int hpcsf_u64_jacobi(uint64_t a, uint64_t n);
 /* Returns r such that r^2 == n (mod p), assuming odd prime p and legendre(n,p)==1. Returns 0 if n==0. */
-uint64_t tonelli_shanks_u64(uint64_t n, uint64_t p);
+uint64_t hpcsf_u64_tonelli_shanks(uint64_t n, uint64_t p);
 
 /* Primality testing */
-bool is_prime_u64(uint64_t n);
-bool bg_is_prime(const BigInt *n, int mr_rounds);
+bool hpcsf_u64_is_prime(uint64_t n);
+bool hpcsf_is_prime(const hpcsf_value *n, int mr_rounds);
 
 /* Fast thread-local PRNG (xoshiro256**) */
 typedef struct {
     uint64_t s[4];
-} RngState;
+} hpcsf_rng;
 
-void rng_seed(RngState *r, uint64_t seed);
-uint64_t rng_next(RngState *r);
-uint64_t rng_range(RngState *r, uint64_t lo, uint64_t hi_excl);
+void hpcsf_rng_seed(hpcsf_rng *r, uint64_t seed);
+uint64_t hpcsf_rng_next(hpcsf_rng *r);
+uint64_t hpcsf_rng_range(hpcsf_rng *r, uint64_t lo, uint64_t hi_excl);
 
 /* High-resolution monotonic wall clock in seconds */
-double pf_now_sec(void);
+double hpcsf_now_sec(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* PF_MODMATH_H */
+#endif /* HPCSF_MODMATH_H */

@@ -7,8 +7,8 @@ if errorlevel 1 (
 )
 if not exist build mkdir build
 cl /nologo /O2 /Oi /Ot /GL /arch:AVX2 /W4 /D_CRT_SECURE_NO_WARNINGS ^
-   /Fe:build\pf.exe /Fo:build\ ^
+   /Fe:build\hpcsf.exe /Fo:build\ ^
    src\main.c src\bigint.c src\modmath.c src\trial_rho.c src\ecm.c src\ecm_gpu.c src\siqs.c ^
    /link /LTCG
 if errorlevel 1 exit /b 1
-echo Build succeeded: build\pf.exe
+echo Build succeeded: build\hpcsf.exe

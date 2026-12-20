@@ -1,8 +1,9 @@
-# pf — Hybrid Pure-C Semiprime Factorizer
+# hpcsf — High-Performance C Semiprime Factorizer
 
 A fast, zero-dependency pure-C integer/semiprime factorization engine built for x64 Windows with MSVC intrinsics, AVX2 SIMD, Win32 multi-threading, and runtime-loaded OpenCL GPU acceleration (targeting NVIDIA RTX 3070).
 
-> **Status:** `v0.1.0-alpha.1` (in active development on `feature/v0.1.0-alpha.1`). See [tracking issue #1](https://github.com/uberfap/pf/issues/1).
+> **Status:** `v0.1.0-alpha.1` (in active development on `feature/v0.1.0-alpha.1`).
+> **Naming convention:** core integer type `hpcsf_value`, public API prefixed `hpcsf_`, internal helpers prefixed `_hpcsf_`.
 > **License:** TBD (awaiting repository owner selection).
 
 ## Architecture
@@ -32,17 +33,17 @@ No external libraries or SDKs are required.
 build.bat
 ```
 
-Output: `build\pf.exe` (compiled with `/O2 /Oi /Ot /GL /arch:AVX2 /W4 /LTCG`).
+Output: `build\hpcsf.exe` (compiled with `/O2 /Oi /Ot /GL /arch:AVX2 /W4 /LTCG`).
 
 ## Usage
 
 ```bat
-build\pf.exe --test
-build\pf.exe --bench
-build\pf.exe --gpu-info
-build\pf.exe -v <N>
-build\pf.exe -t 16 --method siqs <N>
-build\pf.exe --method gpu-ecm --b1 11000 --curves 4096 <N>
+build\hpcsf.exe --test
+build\hpcsf.exe --bench
+build\hpcsf.exe --gpu-info
+build\hpcsf.exe -v <N>
+build\hpcsf.exe -t 16 --method siqs <N>
+build\hpcsf.exe --method gpu-ecm --b1 11000 --curves 4096 <N>
 ```
 
 Input `<N>` supports decimal or `0x`-prefixed hexadecimal integers up to 4096 bits.

@@ -1,5 +1,5 @@
-#ifndef PF_ECM_H
-#define PF_ECM_H
+#ifndef HPCSF_ECM_H
+#define HPCSF_ECM_H
 
 #include "modmath.h"
 
@@ -14,15 +14,15 @@ typedef struct {
     int num_threads;
     uint64_t seed;
     bool verbose;
-} EcmParams;
+} hpcsf_ecm_params;
 
 /* Runs multi-threaded CPU Montgomery ECM (Stage 1 + Stage 2 BSGS).
  * Returns true if a non-trivial factor of n is found and stored in *factor. */
-bool factor_ecm_cpu(BigInt *factor, const BigInt *n, const PrimeTable *pt,
-                    const EcmParams *params, uint32_t *curves_done_out);
+bool hpcsf_factor_ecm_cpu(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_prime_table *pt,
+                    const hpcsf_ecm_params *params, uint32_t *curves_done_out);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* PF_ECM_H */
+#endif /* HPCSF_ECM_H */

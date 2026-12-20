@@ -1,5 +1,5 @@
-#ifndef PF_SIQS_H
-#define PF_SIQS_H
+#ifndef HPCSF_SIQS_H
+#define HPCSF_SIQS_H
 
 #include "modmath.h"
 
@@ -11,7 +11,7 @@ typedef struct {
     int num_threads;
     bool verbose;
     double timeout_sec; /* 0 = no timeout */
-} SiqsParams;
+} hpcsf_siqs_params;
 
 typedef struct {
     uint32_t multiplier_k;
@@ -22,15 +22,15 @@ typedef struct {
     uint32_t poly_a_count;
     double sieve_sec;
     double linalg_sec;
-} SiqsStats;
+} hpcsf_siqs_stats;
 
 /* Multi-threaded AVX2 Self-Initializing Quadratic Sieve with Single Large Prime Variation.
  * Returns true if a non-trivial factor of n is found. */
-bool factor_siqs(BigInt *factor, const BigInt *n, const PrimeTable *pt,
-                 const SiqsParams *params, SiqsStats *stats_out);
+bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_prime_table *pt,
+                 const hpcsf_siqs_params *params, hpcsf_siqs_stats *stats_out);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* PF_SIQS_H */
+#endif /* HPCSF_SIQS_H */

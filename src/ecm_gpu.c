@@ -89,7 +89,7 @@ typedef struct {
 
 static ClApi g_cl;
 
-static bool load_opencl(void) {
+static bool _hpcsf_load_opencl(void) {
     if (g_cl.loaded) return g_cl.lib != NULL;
     g_cl.loaded = true;
     HMODULE lib = LoadLibraryA("OpenCL.dll");
@@ -125,8 +125,8 @@ static bool load_opencl(void) {
     return true;
 }
 
-static bool pick_gpu_device(cl_device_id *dev_out, GpuInfo *info_out) {
-    if (!load_opencl()) return false;
+static bool _hpcsf_pick_gpu_device(cl_device_id *dev_out, hpcsf_gpu_info *info_out) {
+    if (!_hpcsf_load_opencl()) return false;
     cl_uint nplat = 0;
     if (g_cl.clGetPlatformIDs(0, NULL, &nplat) != CL_SUCCESS || nplat == 0) return false;
     cl_platform_id plats[16];
@@ -154,9 +154,9 @@ static bool pick_gpu_device(cl_device_id *dev_out, GpuInfo *info_out) {
     return false;
 }
 
-bool ecm_gpu_probe(GpuInfo *info) {
+bool hpcsf_ecm_gpu_probe(hpcsf_gpu_info *info) {
     if (info) memset(info, 0, sizeof(*info));
-    return pick_gpu_device(NULL, info);
+    return _hpcsf_pick_gpu_device(NULL, info);
 }
 
 /* --------------------------------------------------------------------------
@@ -178,7 +178,7 @@ static const char *g_ecm_kernel_src =
 "    return 1;\n"
 "}\n"
 "\n"
-"inline void mont_add(bn_t *out, const bn_t *a, const bn_t *b, const bn_t *mod) {\n"
+"inline void hpcsf_mont_add(bn_t *out, const bn_t *a, const bn_t *b, const bn_t *mod) {\n"
 "    ulong carry = 0;\n"
 "    bn_t s;\n"
 "    for (int i = 0; i < NLIMBS; i++) {\n"
@@ -198,7 +198,7 @@ static const char *g_ecm_kernel_src =
 "    }\n"
 "}\n"
 "\n"
-"inline void mont_sub(bn_t *out, const bn_t *a, const bn_t *b, const bn_t *mod) {\n"
+"inline void hpcsf_mont_sub(bn_t *out, const bn_t *a, const bn_t *b, const bn_t *mod) {\n"
 "    long borrow = 0;\n"
 "    bn_t d;\n"
 "    for (int i = 0; i < NLIMBS; i++) {\n"
@@ -218,7 +218,7 @@ static const char *g_ecm_kernel_src =
 "    }\n"
 "}\n"
 "\n"
-"inline void mont_mul(bn_t *out, const bn_t *a, const bn_t *b, const bn_t *mod, uint n0inv) {\n"
+"inline void hpcsf_mont_mul(bn_t *out, const bn_t *a, const bn_t *b, const bn_t *mod, uint n0inv) {\n"
 "    uint t[NLIMBS + 2];\n"
 "    for (int i = 0; i < NLIMBS + 2; i++) t[i] = 0;\n"
 "    for (int i = 0; i < NLIMBS; i++) {\n"
@@ -263,34 +263,34 @@ static const char *g_ecm_kernel_src =
 "\n"
 "inline void ec_dbl_proj(pt_t *out, const pt_t *p, const bn_t *anum, const bn_t *aden, const bn_t *mod, uint n0inv) {\n"
 "    bn_t t1, t2, u, v, d;\n"
-"    mont_add(&t1, &p->x, &p->z, mod);\n"
-"    mont_sub(&t2, &p->x, &p->z, mod);\n"
-"    mont_mul(&u, &t1, &t1, mod, n0inv);\n"
-"    mont_mul(&v, &t2, &t2, mod, n0inv);\n"
-"    mont_sub(&d, &u, &v, mod);\n"
-"    mont_mul(&t1, &u, &v, mod, n0inv);\n"
-"    mont_mul(&out->x, &t1, aden, mod, n0inv);\n"
-"    mont_mul(&t1, aden, &v, mod, n0inv);\n"
-"    mont_mul(&t2, anum, &d, mod, n0inv);\n"
-"    mont_add(&u, &t1, &t2, mod);\n"
-"    mont_mul(&out->z, &d, &u, mod, n0inv);\n"
+"    hpcsf_mont_add(&t1, &p->x, &p->z, mod);\n"
+"    hpcsf_mont_sub(&t2, &p->x, &p->z, mod);\n"
+"    hpcsf_mont_mul(&u, &t1, &t1, mod, n0inv);\n"
+"    hpcsf_mont_mul(&v, &t2, &t2, mod, n0inv);\n"
+"    hpcsf_mont_sub(&d, &u, &v, mod);\n"
+"    hpcsf_mont_mul(&t1, &u, &v, mod, n0inv);\n"
+"    hpcsf_mont_mul(&out->x, &t1, aden, mod, n0inv);\n"
+"    hpcsf_mont_mul(&t1, aden, &v, mod, n0inv);\n"
+"    hpcsf_mont_mul(&t2, anum, &d, mod, n0inv);\n"
+"    hpcsf_mont_add(&u, &t1, &t2, mod);\n"
+"    hpcsf_mont_mul(&out->z, &d, &u, mod, n0inv);\n"
 "}\n"
 "\n"
 "inline void ec_add_proj(pt_t *out, const pt_t *p, const pt_t *q, const pt_t *diff, const bn_t *mod, uint n0inv) {\n"
 "    bn_t t1, t2, u, v, ap, am, ap2, am2;\n"
-"    mont_sub(&t1, &p->x, &p->z, mod);\n"
-"    mont_add(&t2, &q->x, &q->z, mod);\n"
-"    mont_mul(&u, &t1, &t2, mod, n0inv);\n"
-"    mont_add(&t1, &p->x, &p->z, mod);\n"
-"    mont_sub(&t2, &q->x, &q->z, mod);\n"
-"    mont_mul(&v, &t1, &t2, mod, n0inv);\n"
-"    mont_add(&ap, &u, &v, mod);\n"
-"    mont_sub(&am, &u, &v, mod);\n"
-"    mont_mul(&ap2, &ap, &ap, mod, n0inv);\n"
-"    mont_mul(&am2, &am, &am, mod, n0inv);\n"
+"    hpcsf_mont_sub(&t1, &p->x, &p->z, mod);\n"
+"    hpcsf_mont_add(&t2, &q->x, &q->z, mod);\n"
+"    hpcsf_mont_mul(&u, &t1, &t2, mod, n0inv);\n"
+"    hpcsf_mont_add(&t1, &p->x, &p->z, mod);\n"
+"    hpcsf_mont_sub(&t2, &q->x, &q->z, mod);\n"
+"    hpcsf_mont_mul(&v, &t1, &t2, mod, n0inv);\n"
+"    hpcsf_mont_add(&ap, &u, &v, mod);\n"
+"    hpcsf_mont_sub(&am, &u, &v, mod);\n"
+"    hpcsf_mont_mul(&ap2, &ap, &ap, mod, n0inv);\n"
+"    hpcsf_mont_mul(&am2, &am, &am, mod, n0inv);\n"
 "    bn_t dx = diff->x, dz = diff->z;\n"
-"    mont_mul(&out->x, &dz, &ap2, mod, n0inv);\n"
-"    mont_mul(&out->z, &dx, &am2, mod, n0inv);\n"
+"    hpcsf_mont_mul(&out->x, &dz, &ap2, mod, n0inv);\n"
+"    hpcsf_mont_mul(&out->z, &dx, &am2, mod, n0inv);\n"
 "}\n"
 "\n"
 "inline void ec_mul_u32(pt_t *q, uint k, const bn_t *anum, const bn_t *aden, const bn_t *mod, uint n0inv) {\n"
@@ -317,7 +317,7 @@ static const char *g_ecm_kernel_src =
 "    bn_t a;\n"
 "    a.d[0] = v;\n"
 "    for (int i = 1; i < NLIMBS; i++) a.d[i] = 0;\n"
-"    mont_mul(out, &a, r2, mod, n0inv);\n"
+"    hpcsf_mont_mul(out, &a, r2, mod, n0inv);\n"
 "}\n"
 "\n"
 "__kernel void ecm_stage1(\n"
@@ -342,28 +342,28 @@ static const char *g_ecm_kernel_src =
 "    sig_raw.d[0] = (uint)(sig64 & 0xFFFFFFFFu);\n"
 "    sig_raw.d[1] = (uint)(sig64 >> 32);\n"
 "    for (int i = 2; i < NLIMBS; i++) sig_raw.d[i] = 0;\n"
-"    bn_t sig; mont_mul(&sig, &sig_raw, &r2, &mod, n0inv);\n"
+"    bn_t sig; hpcsf_mont_mul(&sig, &sig_raw, &r2, &mod, n0inv);\n"
 "    bn_t c3, c4, c5, c16;\n"
 "    mont_from_u32(&c3, 3u, &r2, &mod, n0inv);\n"
 "    mont_from_u32(&c4, 4u, &r2, &mod, n0inv);\n"
 "    mont_from_u32(&c5, 5u, &r2, &mod, n0inv);\n"
 "    mont_from_u32(&c16, 16u, &r2, &mod, n0inv);\n"
 "    bn_t t1, u, v, u3, v3, vmu, vmu3, upv, anum, aden;\n"
-"    mont_mul(&t1, &sig, &sig, &mod, n0inv);\n"
-"    mont_sub(&u, &t1, &c5, &mod);\n"
-"    mont_mul(&v, &c4, &sig, &mod, n0inv);\n"
-"    mont_mul(&t1, &u, &u, &mod, n0inv);\n"
-"    mont_mul(&u3, &t1, &u, &mod, n0inv);\n"
-"    mont_mul(&t1, &v, &v, &mod, n0inv);\n"
-"    mont_mul(&v3, &t1, &v, &mod, n0inv);\n"
-"    mont_sub(&vmu, &v, &u, &mod);\n"
-"    mont_mul(&t1, &vmu, &vmu, &mod, n0inv);\n"
-"    mont_mul(&vmu3, &t1, &vmu, &mod, n0inv);\n"
-"    mont_mul(&t1, &c3, &u, &mod, n0inv);\n"
-"    mont_add(&upv, &t1, &v, &mod);\n"
-"    mont_mul(&anum, &vmu3, &upv, &mod, n0inv);\n"
-"    mont_mul(&t1, &u3, &v, &mod, n0inv);\n"
-"    mont_mul(&aden, &c16, &t1, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&t1, &sig, &sig, &mod, n0inv);\n"
+"    hpcsf_mont_sub(&u, &t1, &c5, &mod);\n"
+"    hpcsf_mont_mul(&v, &c4, &sig, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&t1, &u, &u, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&u3, &t1, &u, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&t1, &v, &v, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&v3, &t1, &v, &mod, n0inv);\n"
+"    hpcsf_mont_sub(&vmu, &v, &u, &mod);\n"
+"    hpcsf_mont_mul(&t1, &vmu, &vmu, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&vmu3, &t1, &vmu, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&t1, &c3, &u, &mod, n0inv);\n"
+"    hpcsf_mont_add(&upv, &t1, &v, &mod);\n"
+"    hpcsf_mont_mul(&anum, &vmu3, &upv, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&t1, &u3, &v, &mod, n0inv);\n"
+"    hpcsf_mont_mul(&aden, &c16, &t1, &mod, n0inv);\n"
 "    pt_t q;\n"
 "    q.x = u3;\n"
 "    q.z = v3;\n"
@@ -375,7 +375,7 @@ static const char *g_ecm_kernel_src =
 "    }\n"
 "}\n";
 
-static uint32_t inv_mod_2_32(uint32_t a) {
+static uint32_t _hpcsf_inv_mod_2_32(uint32_t a) {
     uint32_t x = a;
     x *= 2u - a * x;
     x *= 2u - a * x;
@@ -385,19 +385,19 @@ static uint32_t inv_mod_2_32(uint32_t a) {
     return x;
 }
 
-bool factor_ecm_gpu(BigInt *factor, const BigInt *n, const PrimeTable *pt,
+bool hpcsf_factor_ecm_gpu(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_prime_table *pt,
                     uint32_t B1, uint32_t num_curves, uint64_t seed,
                     bool *gpu_ran, uint32_t *curves_done_out, bool verbose) {
     if (gpu_ran) *gpu_ran = false;
     if (curves_done_out) *curves_done_out = 0;
 
-    int bits = bg_bitlen(n);
-    if (bits > 512 || bg_is_even(n)) return false;
+    int bits = hpcsf_bitlen(n);
+    if (bits > 512 || hpcsf_is_even(n)) return false;
     int nlimbs32 = (bits <= 256) ? 8 : 16;
 
     cl_device_id dev = NULL;
-    GpuInfo info;
-    if (!pick_gpu_device(&dev, &info)) return false;
+    hpcsf_gpu_info info;
+    if (!_hpcsf_pick_gpu_device(&dev, &info)) return false;
 
     /* Prepare Montgomery constants for R = 2^(32 * nlimbs32) */
     uint32_t mod32[16] = {0};
@@ -405,13 +405,13 @@ bool factor_ecm_gpu(BigInt *factor, const BigInt *n, const PrimeTable *pt,
         mod32[i * 2] = (uint32_t)(n->d[i] & 0xFFFFFFFFULL);
         if (i * 2 + 1 < nlimbs32) mod32[i * 2 + 1] = (uint32_t)(n->d[i] >> 32);
     }
-    uint32_t n0inv = (uint32_t)(0u - inv_mod_2_32(mod32[0]));
+    uint32_t n0inv = (uint32_t)(0u - _hpcsf_inv_mod_2_32(mod32[0]));
 
-    BigInt r_bg, one_bg, r2_bg;
-    bg_zero(&r_bg);
-    bg_set_bit(&r_bg, nlimbs32 * 32);
-    bg_mod(&one_bg, &r_bg, n);
-    bg_mulmod(&r2_bg, &one_bg, &one_bg, n);
+    hpcsf_value r_bg, one_bg, r2_bg;
+    hpcsf_zero(&r_bg);
+    hpcsf_set_bit(&r_bg, nlimbs32 * 32);
+    hpcsf_mod(&one_bg, &r_bg, n);
+    hpcsf_mulmod(&r2_bg, &one_bg, &one_bg, n);
 
     uint32_t r2_32[16] = {0};
     for (int i = 0; i < r2_bg.n && (i * 2) < nlimbs32; i++) {
@@ -519,18 +519,18 @@ bool factor_ecm_gpu(BigInt *factor, const BigInt *n, const PrimeTable *pt,
         if (err == CL_SUCCESS) {
             if (gpu_ran) *gpu_ran = true;
             if (curves_done_out) *curves_done_out = num_curves;
-            BigInt z_bg, g;
+            hpcsf_value z_bg, g;
             for (uint32_t c = 0; c < num_curves; c++) {
-                bg_zero(&z_bg);
+                hpcsf_zero(&z_bg);
                 const uint32_t *zp = z_host + (size_t)c * (size_t)nlimbs32;
                 for (int i = 0; i < nlimbs32 / 2; i++) {
                     z_bg.d[i] = (uint64_t)zp[i * 2] | ((uint64_t)zp[i * 2 + 1] << 32);
                 }
                 z_bg.n = nlimbs32 / 2;
-                bg_norm(&z_bg);
-                bg_gcd(&g, &z_bg, n);
-                if (bg_cmp_u64(&g, 1) > 0 && bg_cmp(&g, n) < 0) {
-                    bg_copy(factor, &g);
+                hpcsf_norm(&z_bg);
+                hpcsf_gcd(&g, &z_bg, n);
+                if (hpcsf_cmp_u64(&g, 1) > 0 && hpcsf_cmp(&g, n) < 0) {
+                    hpcsf_copy(factor, &g);
                     found = true;
                     break;
                 }

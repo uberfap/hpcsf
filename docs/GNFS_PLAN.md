@@ -7,18 +7,18 @@ For balanced semiprimes above ~300–330 bits (~90–100 decimal digits), the Se
 - **SIQS:** $L_n[1/2, 1]$
 - **GNFS:** $L_n[1/3, (64/9)^{1/3}] \approx L_n[1/3, 1.923]$
 
-## Proposed Modules on Top of `pf`'s Existing Primitives
+## Proposed Modules on Top of `hpcsf`'s Existing Primitives
 
 1. **`src/gnfs_poly.c` — Polynomial Selection**
    - Base-$m$ initial polynomial pair $(f, g)$ with $\deg(f) = 5$ (300–512+ bits) and linear $g(x) = x - m$.
    - Skewness optimization and Kleinjung's root-sieve / Murphy-$E$ scoring to maximize smoothness yield across both the rational and algebraic sides.
-   - Reuses `BigInt`, `MontCtx`, and `PrimeTable` directly.
+   - Reuses `hpcsf_value`, `hpcsf_mont_ctx`, and `hpcsf_prime_table` directly.
 
 2. **`src/gnfs_sieve.c` — Special-q Lattice Sieving**
    - Two-sided (rational + algebraic) factor bases with projective roots.
    - Gauss-reduced 2D lattice basis for each special-$q$ ideal.
    - L1/L2 cache-friendly bucket sieving (extending our AVX2 `_mm256_subs_epu8` threshold scanner).
-   - Dual large-prime cofactorization (fast 64-bit `rho_brent_u64` + `is_prime_u64` + small ECM fallback).
+   - Dual large-prime cofactorization (fast 64-bit `hpcsf_rho_brent_u64` + `hpcsf_u64_is_prime` + small ECM fallback).
    - Candidate offload path for GPU cofactorization (reusing our runtime `OpenCL.dll` loader on RTX 3070).
 
 3. **`src/gnfs_linalg.c` — Sparse GF(2) Block Lanczos / Wiedemann**
