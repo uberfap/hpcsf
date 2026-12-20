@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, "feature/**", "fix/**" ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build hpcsf.exe
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          cl /nologo /O2 /Oi /Ot /GL /arch:AVX2 /W4 /D_CRT_SECURE_NO_WARNINGS /Fe:build\hpcsf.exe /Fo:build\ src\main.c src\bigint.c src\modmath.c src\trial_rho.c src\ecm.c src\ecm_gpu.c src\siqs.c /link /LTCG
+
+      - name: Run test suite
+        shell: cmd
+        run: build\hpcsf.exe --test
+
+      - name: Run GPU probe
+        shell: cmd
+        run: build\hpcsf.exe --gpu-info
