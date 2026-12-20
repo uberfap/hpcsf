@@ -2,9 +2,9 @@
 
 A fast, zero-dependency pure-C integer/semiprime factorization engine built for x64 Windows with MSVC intrinsics, AVX2 SIMD, Win32 multi-threading, and runtime-loaded OpenCL GPU acceleration (targeting NVIDIA RTX 3070).
 
-> **Status:** `v0.1.0-alpha.1` (in active development on `feature/v0.1.0-alpha.1`).
+> **Status:** `v0.1.0-alpha.2` (in development on `feature/v0.1.0-alpha.2-siqs-scaling`).
 > **Naming convention:** core integer type `hpcsf_value`, public API prefixed `hpcsf_`, internal helpers prefixed `_hpcsf_`.
-> **License:** TBD (awaiting repository owner selection).
+> **License:** [MIT](LICENSE).
 
 ## Architecture
 
@@ -12,12 +12,13 @@ Hybrid general-purpose pipeline:
 
 1. **Primality & Exact Checks** — deterministic 7-base Miller-Rabin (`< 2^64`), probabilistic Miller-Rabin (`>= 2^64`), integer square root & perfect-power detection.
 2. **Fast Front-End** — sieved trial division (`<= 10^6`), Brent's Pollard Rho (64-bit & multi-limb Montgomery loops with batched GCD), Pollard's `p-1` Stage 1.
-3. **Balanced/Medium Semiprimes (`<= 220` bits)** — multi-threaded **Self-Initializing Quadratic Sieve (SIQS)**:
-   - Knuth-Schroeppel multiplier selection
-   - Gray-code polynomial switching (2 add/sub root updates per prime)
-   - `uint8_t` log sieve + AVX2 `_mm256_subs_epu8` unsigned threshold scan (32 slots/iter)
-   - Single Large Prime Variation (SLPV) with hash-bucket pairing
-   - AVX2 bit-packed GF(2) Gaussian elimination + exact square root extraction
+3. **Balanced/Medium Semiprimes (`<= 330` bits)** — multi-threaded **Self-Initializing Quadratic Sieve (SIQS)**:
+   - Knuth-Schroeppel multiplier selection & 64-bit `Bainv2` Gray-code switching
+   - Adaptive overflow-safe `log_scale` + small-prime skip (no `uint8_t` wraparound past 330+ bits)
+   - 32 KB L1 cache-blocked segmented + packed 4-byte bucket sieving + 4× unrolled direct sieve + AVX2 `_mm256_subs_epu8` scan
+   - Precomputed Lemire reciprocal root-hit trial division (zero BigInt divisions on non-dividing primes)
+   - Single Large Prime Variation (SLPV) with scaled hash-bucket pairing
+   - Iterative singleton column filtering + sparse **64-wide Montgomery Block Lanczos** GF(2) solver (with Bunch-Kaufman 1×1/2×2 pivoting and AVX2 dense GE fallback)
 4. **Large / Unbalanced Semiprimes** — **Montgomery ECM**:
    - **GPU Stage 1** (`OpenCL.dll` loaded dynamically at runtime; zero CUDA/OpenCL SDK needed; inversion-free projective $A_{24} = (A_{\text{num}} : A_{\text{den}})$ 32-bit-limb CIOS kernel for 256/512-bit moduli; automatic CPU fallback)
    - **CPU Stage 1 + Stage 2 BSGS** (multi-threaded Win32 workers, Suyama parameterization, early cancellation)
@@ -47,3 +48,16 @@ build\hpcsf.exe --method gpu-ecm --b1 11000 --curves 4096 <N>
 ```
 
 Input `<N>` supports decimal or `0x`-prefixed hexadecimal integers up to 4096 bits.
+
+## Measured Balanced Semiprime Benchmarks (`v0.1.0-alpha.2`)
+
+Measured on deterministic true semiprimes (both factors verified prime, MSVC 2022 x64 `/O2 /GL /arch:AVX2 /W4 /LTCG`, 20 logical threads):
+
+| Bits | Baseline (`v0.1.0-alpha.1`) | `v0.1.0-alpha.2` | Speedup | Linear Algebra (`alpha.2`) |
+|---:|---:|---:|---:|---:|
+| 160 | `0.1421s` | `0.0458s` | 3.10× | `0.006s` (dense GE) |
+| 180 | `0.5567s` | `0.2059s` | 2.70× | `0.034s` (dense GE) |
+| 200 | `1.8290s` | `0.5900s` | 3.10× | `0.110s` (Block Lanczos) |
+| 220 | `7.6826s` | `2.2254s` | 3.45× | `0.108s` (Block Lanczos) |
+| 240 | `60.2083s` | `11.0992s` | 5.42× | `0.343s` (Block Lanczos) |
+| 260 | *(near `uint8` limit)* | `45.9488s` | new | `0.619s` (Block Lanczos, 64/64) |
