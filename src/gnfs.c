@@ -31,12 +31,19 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     /* 1. Polynomial selection */
     hpcsf_gnfs_poly poly;
     if (!hpcsf_gnfs_poly_select_base_m(&poly, n, cfg.degree)) {
+        if (cfg.verbose) printf("[GNFS] no monic base-m candidate with an inert-prime witness\n");
         return false;
     }
     if (cfg.verbose) {
-        printf("[GNFS] poly degree=%d selected (verified f(m)==N)\n", poly.degree);
+        char buf[HPCSF_MAX_BITS / 3 + 3];
+        printf("[GNFS] poly degree=%d selected (verified f(m)==N), m=%s\n",
+               poly.degree, hpcsf_to_dec(&poly.m, buf, sizeof(buf)));
+        for (int i = 0; i <= poly.degree; i++)
+            printf("[GNFS] c[%d]=%s\n", i, hpcsf_to_dec(&poly.coeff[i], buf, sizeof(buf)));
         fflush(stdout);
     }
+
+    if (!hpcsf_gnfs_sqrt_preflight(&poly, pt, cfg.sqrt_mode, cfg.verbose)) return false;
 
     /* 2. Factor bases + quadratic characters */
     hpcsf_gnfs_fb fb;
@@ -268,6 +275,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
 }
 
 bool hpcsf_gnfs_selftest(void) {
+    if (!hpcsf_gnfs_poly_selftest()) return false;
     /* Fast structural verification of poly selection + FB + QC */
     hpcsf_value n;
     if (!hpcsf_from_str(&n, "1000000000000000000000000000000000000000039")) {

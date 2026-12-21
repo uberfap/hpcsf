@@ -41,3 +41,58 @@ The two diagnostic inputs, `18446743979220271189` and `6000000000000230000000000
 - Expose relation-collection elapsed time in verbose output. Retain the scalar path for deterministic relation parity tests.
 
 The next research task is relation-collection robustness across different polynomials and input sizes. This audit preserves the current GNFS parameter budget and documents its coverage limitations.
+
+## 2026-12-21: special-form polynomial selection regression (#17)
+
+For N = t^3 - 1 and m = t - h, if the binomial coefficients fit
+the base-m digits, the selected polynomial is (x+h)^3 - 1.
+For h=1 the constant coefficient is zero; h=2 produces constant 7 but
+the polynomial is still (x+1)(x^2+5x+7). Both versions are reducible
+modulo every prime. Consequently the old Hensel 0/0 QR result and
+CRT zero usable primes were **not** evidence that the dependencies
+were nonsquares, nor evidence of broken field arithmetic.
+
+Selection now requires monicity, exact degree, f(m)=N and a finite-field
+irreducibility witness from a bounded small-prime search. It tries
+nearby bases and then offsets on the scale of the integer d-th root
+of m to move beyond the no-carry binomial regime. This is a feasibility
+heuristic, not a guarantee of optimal smoothness or of finding every
+irreducible polynomial. Before sieving, the selected backend checks
+that the prime table contains the required number of inert primes
+(33 in the Hensel window for verify/Hensel, at least one for CRT).
+The checks do not guarantee that a given dependency is a nonzero square.
+
+The finite-field predicate is shared between polynomial selection and
+both sqrt backends; the original gcd criterion was correct. Regression
+tests independently enumerate roots of every monic cubic over the
+primes 2, 3, 5, 7, 11, 13, 17, 19 (15,803 polynomials), cover degree
+drop and quartic examples, and test known exact squares f'(x)^2
+on the two replacement polynomials. Both backends agree with f'(m)
+up to sign, and CRT certifies the exact polynomial identity.
+
+| N | New m | Coefficients [c0,c1,c2,c3] | Independent inert witness | Full relations / columns (3000 lines) |
+|---|---:|---|---:|---:|
+| 2^96-1 | 4294965670 | [3976705,7931629,4878,1] | 11 | 90 / 500 |
+| 2^120-1 | 1099511617454 | [232288793,319631053,30966,1] | 43 | 22 / 507 |
+
+The witnesses were also independently checked by direct enumeration
+of roots over F_11 and F_43, respectively. Both full runs report
+33/33 available inert primes then stop for insufficient relations
+(about 1.1s and 1.2s, respectively, in a single local MSVC run).
+These are composite special-form stress fixtures, not balanced
+semiprimes. They are **not** successful end-to-end GNFS factorizations.
+Relation coverage remains tracked by #16.
+
+All 24 built-in tests passed. The existing 80-bit regression
+1000000000100000000002379 retains the original polynomial and 659
+relations, and verify mode proves CRT/Hensel agreement, exact CRT
+certification and X^2=Y^2 modulo N before recovering
+1000000000039 * 1000000000061.
+
+Reproduce with:
+```bat
+build\hpcsf.exe --test
+build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 -v 1000000000100000000002379
+build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 -v 79228162514264337593543950335
+build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 -v 1329227995784915872903807060280344575
+```

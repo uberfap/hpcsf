@@ -1,5 +1,6 @@
 #include "gnfs_poly.h"
 #include "modmath.h"
+#include "gnfs_field.h"
 #include <string.h>
 
 /* Compute floor(n^(1/d)) via integer Newton's method.
@@ -71,12 +72,54 @@ static bool _hpcsf_iroot_floor(hpcsf_value *out, const hpcsf_value *n, int d) {
     return true;
 }
 
+/* Precondition: p is prime. Reject degree drop instead of silently
+ * running finite-field arithmetic with a zero leading coefficient. */
+bool hpcsf_gnfs_poly_is_inert(const hpcsf_gnfs_poly *poly, uint32_t p) {
+    if (!poly || poly->degree < 2 || poly->degree > HPCSF_GNFS_MAX_DEG || p < 2) return false;
+    gf_poly f;
+    _gf_poly_at_prime(&f, poly, p);
+    return _gf_is_irreducible(&f, p);
+}
+
+/* Search bounded, distinct small prime witnesses. A monic polynomial
+ * irreducible modulo any prime is irreducible over Q; absence of a witness
+ * is not a proof of reducibility. */
+static bool _has_inert_witness(const hpcsf_gnfs_poly *poly) {
+    static const uint32_t primes[] = {
+        3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59,
+        61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127,
+        131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191,
+        193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251
+    };
+    for (size_t i = 0; i < sizeof(primes)/sizeof(primes[0]); i++)
+        if (hpcsf_gnfs_poly_is_inert(poly, primes[i])) return true;
+    return false;
+}
+
+static bool _base_m_candidate(hpcsf_gnfs_poly *out, const hpcsf_value *n,
+                              const hpcsf_value *m, int degree) {
+    if (hpcsf_cmp_u64(m, 2) < 0) return false;
+    hpcsf_gnfs_poly cand = {0};
+    cand.degree = degree;
+    hpcsf_copy(&cand.m, m);
+    hpcsf_value rem, q;
+    hpcsf_copy(&rem, n);
+    for (int i = 0; i <= degree; i++) {
+        if (!hpcsf_divmod(&q, &cand.coeff[i], &rem, m)) return false;
+        hpcsf_copy(&rem, &q);
+    }
+    if (!hpcsf_is_zero(&rem) || !hpcsf_is_one(&cand.coeff[degree]) ||
+        hpcsf_is_zero(&cand.coeff[0]) || !hpcsf_gnfs_poly_verify(&cand, n) ||
+        !_has_inert_witness(&cand)) return false;
+    *out = cand;
+    return true;
+}
+
 bool hpcsf_gnfs_poly_select_base_m(hpcsf_gnfs_poly *out,
                                    const hpcsf_value *n,
                                    int degree) {
     if (!out || !n || hpcsf_is_zero(n)) return false;
     memset(out, 0, sizeof(*out));
-
     if (degree <= 0) {
         int bits = hpcsf_bitlen(n);
         if (bits <= 180)      degree = 3;
@@ -85,29 +128,32 @@ bool hpcsf_gnfs_poly_select_base_m(hpcsf_gnfs_poly *out,
     }
     if (degree < 2 || degree > HPCSF_GNFS_MAX_DEG) return false;
 
-    hpcsf_value m;
+    hpcsf_value m, cand_m, offset, delta;
     if (!_hpcsf_iroot_floor(&m, n, degree)) return false;
-    if (hpcsf_cmp_u64(&m, 2) < 0) return false;
+    if (_base_m_candidate(out, n, &m, degree)) return true;
 
-    out->degree = degree;
-    hpcsf_copy(&out->m, &m);
-
-    /* Base-m expansion: N = sum_{i=0}^{d} coeff[i] * m^i */
-    hpcsf_value rem, q, r;
-    hpcsf_copy(&rem, n);
-    int i = 0;
-    while (!hpcsf_is_zero(&rem) && i <= HPCSF_GNFS_MAX_DEG) {
-        if (!hpcsf_divmod(&q, &r, &rem, &m)) return false;
-        hpcsf_copy(&out->coeff[i], &r);
-        hpcsf_copy(&rem, &q);
-        i++;
-    }
-    if (!hpcsf_is_zero(&rem)) return false; /* degree too small */
-    if (i - 1 != degree) {
-        out->degree = i - 1;
+    /* Nearby bases preserve small coefficients for ordinary inputs. */
+    for (uint64_t i = 1; i <= 8; i++) {
+        if (hpcsf_cmp_u64(&m, i + 2) < 0) break;
+        hpcsf_sub_u64(&cand_m, &m, i);
+        if (_base_m_candidate(out, n, &cand_m, degree)) return true;
     }
 
-    return hpcsf_gnfs_poly_verify(out, n);
+    /* On N=t^d-1, nearby bases t-h yield (x+h)^d-1 until
+     * h^d crosses m and creates a carry. Jump to that scale rather than
+     * spending thousands of attempts on provably reducible translates.
+     * This is a bounded heuristic, not general polynomial quality selection. */
+    if (!_hpcsf_iroot_floor(&offset, &m, degree) || hpcsf_is_zero(&offset)) return false;
+    for (int scale = 0; scale < 6; scale++) {
+        for (uint64_t i = 0; i < 16; i++) {
+            hpcsf_add_u64(&delta, &offset, i);
+            if (hpcsf_cmp(&m, &delta) <= 0) break;
+            hpcsf_sub(&cand_m, &m, &delta);
+            if (_base_m_candidate(out, n, &cand_m, degree)) return true;
+        }
+        hpcsf_add(&offset, &offset, &offset);
+    }
+    return false; /* No supported candidate, not a proof N is prime. */
 }
 
 bool hpcsf_gnfs_poly_verify(const hpcsf_gnfs_poly *poly,
@@ -147,4 +193,53 @@ uint64_t hpcsf_gnfs_poly_deriv_mod_u64(const hpcsf_gnfs_poly *poly,
         if (acc >= p) acc -= p;
     }
     return acc;
+}
+
+/* Independent oracle: a cubic over a field is irreducible iff it has
+ * no root. Exhaust all small monic cubics, including inseparable cases. */
+bool hpcsf_gnfs_poly_selftest(void) {
+    static const uint32_t primes[] = {2, 3, 5, 7, 11, 13, 17, 19};
+    hpcsf_gnfs_poly poly = {0};
+    poly.degree = 3;
+    hpcsf_set_u64(&poly.coeff[3], 1);
+    for (size_t j = 0; j < sizeof(primes)/sizeof(primes[0]); j++) {
+        uint32_t p = primes[j];
+        for (uint32_t a = 0; a < p; a++) for (uint32_t b = 0; b < p; b++)
+        for (uint32_t c = 0; c < p; c++) {
+            hpcsf_set_u64(&poly.coeff[0], a);
+            hpcsf_set_u64(&poly.coeff[1], b);
+            hpcsf_set_u64(&poly.coeff[2], c);
+            bool root = false;
+            for (uint32_t x = 0; x < p; x++)
+                if ((((x+c)*x+b)*x+a) % p == 0) { root = true; break; }
+            if (hpcsf_gnfs_poly_is_inert(&poly, p) == root) return false;
+        }
+    }
+    /* Degree drop and irreducible higher-degree examples over F_2. */
+    hpcsf_set_u64(&poly.coeff[3], 2);
+    if (hpcsf_gnfs_poly_is_inert(&poly, 2)) return false;
+    memset(&poly, 0, sizeof(poly));
+    poly.degree = 4;
+    hpcsf_set_u64(&poly.coeff[0], 1);
+    hpcsf_set_u64(&poly.coeff[1], 1);
+    hpcsf_set_u64(&poly.coeff[4], 1);
+    if (!hpcsf_gnfs_poly_is_inert(&poly, 2)) return false;
+    hpcsf_set_u64(&poly.coeff[1], 0);
+    hpcsf_set_u64(&poly.coeff[2], 1); /* (x^2+x+1)^2 */
+    if (hpcsf_gnfs_poly_is_inert(&poly, 2)) return false;
+
+    for (int bits = 96; bits <= 120; bits += 24) {
+        hpcsf_value n;
+        hpcsf_zero(&n); hpcsf_set_bit(&n, bits); hpcsf_sub_u64(&n, &n, 1);
+        memset(&poly, 0, sizeof(poly));
+        poly.degree = 3;
+        hpcsf_set_u64(&poly.coeff[3], 1);
+        hpcsf_set_u64(&poly.coeff[2], 6);
+        hpcsf_set_u64(&poly.coeff[1], 12);
+        hpcsf_set_u64(&poly.coeff[0], 7); /* (x+2)^3-1 */
+        if (_has_inert_witness(&poly)) return false;
+        if (!hpcsf_gnfs_poly_select_base_m(&poly, &n, 3) ||
+            !hpcsf_gnfs_poly_verify(&poly, &n) || !_has_inert_witness(&poly)) return false;
+    }
+    return true;
 }
