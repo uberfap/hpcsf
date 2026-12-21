@@ -392,7 +392,13 @@ static int _hpcsf_run_tests(const hpcsf_prime_table *pt, int threads) {
         _hpcsf_check(ok, "SIQS fast reciprocal root-hit == exact modulo");
     }
 
-    /* 18. GPU probe */
+    /* 18. Double Large Prime (2LP) splitter and cycle graph self-test */
+    {
+        bool ok = hpcsf_siqs_selftest_2lp();
+        _hpcsf_check(ok, "SIQS 2LP cofactor splitter & cycle graph");
+    }
+
+    /* 19. GPU probe */
     hpcsf_gpu_info gi;
     if (hpcsf_ecm_gpu_probe(&gi)) {
         printf("  [INFO] GPU detected: %s (%s, %u CUs, %llu MB)\n",

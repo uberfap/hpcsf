@@ -22,15 +22,19 @@ typedef struct {
     uint32_t poly_a_count;
     double sieve_sec;
     double linalg_sec;
+    uint32_t lp_cycles;
 } hpcsf_siqs_stats;
 
-/* Multi-threaded AVX2 Self-Initializing Quadratic Sieve with Single Large Prime Variation.
+/* Multi-threaded AVX2 Self-Initializing Quadratic Sieve with Double Large Prime (2LP) Variation.
  * Returns true if a non-trivial factor of n is found. */
 bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_prime_table *pt,
                  const hpcsf_siqs_params *params, hpcsf_siqs_stats *stats_out);
 
 /* Self-test for sparse 64-wide GF(2) Block Lanczos linear algebra. */
 bool hpcsf_siqs_selftest_linalg(void);
+
+/* Self-test for Double Large Prime (2LP) cofactor splitter and cycle graph. */
+bool hpcsf_siqs_selftest_2lp(void);
 
 #ifdef __cplusplus
 }
