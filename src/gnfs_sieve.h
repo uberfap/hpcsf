@@ -47,6 +47,8 @@ bool hpcsf_gnfs_line_sieve(hpcsf_gnfs_rel_set *out,
 
 void hpcsf_gnfs_rel_set_free(hpcsf_gnfs_rel_set *rs);
 
+bool hpcsf_gnfs_sieve_selftest(void);
+
 /* Compute rational norm |a - b*m| and sign flag (*is_neg = (a - b*m < 0)). */
 void hpcsf_gnfs_rational_norm(hpcsf_value *out, bool *is_neg,
                               const hpcsf_gnfs_poly *poly,

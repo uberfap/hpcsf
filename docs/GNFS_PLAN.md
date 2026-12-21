@@ -1,6 +1,6 @@
 # GNFS Architecture Roadmap (Future Milestone)
 
-> Status: **Planned / Deferred** (see GitHub issue #7). Not implemented in `v0.1.0-alpha.1`.
+> Status: **Experimental prototype integrated** (PR #13). Base-m selection, line sieving, shared linear algebra and certified odd-degree CRT are implemented. The remaining items describe future development, including advanced polynomial selection and lattice sieving. See [the benchmark audit](GNFS_BENCHMARKS.md).
 
 For balanced semiprimes above ~300–330 bits (~90–100 decimal digits), the Self-Initializing Quadratic Sieve (SIQS) is overtaken asymptotically by the **General Number Field Sieve (GNFS)**:
 

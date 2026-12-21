@@ -61,11 +61,13 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     sp.a_slack = cfg.a_slack;
     sp.verbose = cfg.verbose;
 
+    double sieve_started = hpcsf_now_sec();
     hpcsf_gnfs_rel_set rs;
     if (!hpcsf_gnfs_line_sieve(&rs, &poly, &fb, &sp)) {
         hpcsf_gnfs_fb_free(&fb);
         return false;
     }
+    if (cfg.verbose) printf("[GNFS] Relation collection time=%.6fs\n", hpcsf_now_sec() - sieve_started);
     if (rs.len <= ncols) {
         if (cfg.verbose) {
             printf("[GNFS] insufficient relations: %u <= %u\n", rs.len, ncols);

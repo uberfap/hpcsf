@@ -421,6 +421,7 @@ static int _hpcsf_run_tests(const hpcsf_prime_table *pt, int threads) {
     {
         bool ok = hpcsf_gnfs_selftest();
         _hpcsf_check(ok, "GNFS poly selection, factor bases & QC");
+        _hpcsf_check(hpcsf_gnfs_sieve_selftest(), "GNFS reciprocal and AVX2 relation parity");
         _hpcsf_check(hpcsf_gnfs_sqrt_selftest(), "GNFS CRT exact certificate, Hensel parity & rejection");
     }
 
@@ -480,6 +481,7 @@ static void _hpcsf_run_bench(const hpcsf_prime_table *pt, int threads, bool use_
         opts.method = cases[i].method;
         opts.ecm_b1 = 11000;
         opts.ecm_curves = 128;
+        opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_AUTO;
 
         FactorList fl = {0};
         double t0 = hpcsf_now_sec();
