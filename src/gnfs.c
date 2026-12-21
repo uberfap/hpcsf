@@ -44,7 +44,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         return false;
     }
     uint32_t ncols = 1u + fb.rfb_len + fb.afb_len + fb.qcb_len;
-    uint32_t target_rels = ncols + 64u;
+    uint32_t target_rels = ncols + 128u;
     if (cfg.verbose) {
         printf("[GNFS] FB: rfb=%u afb=%u qc=%u (ncols=%u, target=%u)\n",
                fb.rfb_len, fb.afb_len, fb.qcb_len, ncols, target_rels);
@@ -75,20 +75,124 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         return false;
     }
 
-    /* 4. Build sparse CSR matrix for shared 64-wide Block Lanczos */
+    /* 4. Iterative singleton / empty-column filtering */
+    uint32_t afb_base = 1u + fb.rfb_len;
+    uint32_t qc_base = afb_base + fb.afb_len;
+
+    uint8_t  *row_alive = (uint8_t *)malloc(rs.len);
+    uint8_t  *col_alive = (uint8_t *)malloc(ncols);
+    uint32_t *col_wt    = (uint32_t *)malloc((size_t)ncols * sizeof(uint32_t));
+    uint32_t *col_map   = (uint32_t *)malloc((size_t)ncols * sizeof(uint32_t));
+    if (!row_alive || !col_alive || !col_wt || !col_map) {
+        free(row_alive); free(col_alive); free(col_wt); free(col_map);
+        hpcsf_gnfs_rel_set_free(&rs);
+        hpcsf_gnfs_fb_free(&fb);
+        return false;
+    }
+    memset(row_alive, 1, rs.len);
+    memset(col_alive, 1, ncols);
+
+    uint32_t nactive = rs.len;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        memset(col_wt, 0, (size_t)ncols * sizeof(uint32_t));
+
+        for (uint32_t r = 0; r < rs.len; r++) {
+            if (!row_alive[r]) continue;
+            const hpcsf_gnfs_rel *rel = &rs.rels[r];
+            if (rel->r_neg && col_alive[0]) col_wt[0]++;
+            for (uint32_t i = 0; i < rel->rfb_n; i++) {
+                uint32_t c = 1u + rel->rfb_idx[i];
+                if (col_alive[c]) col_wt[c]++;
+            }
+            for (uint32_t i = 0; i < rel->afb_n; i++) {
+                uint32_t c = afb_base + rel->afb_idx[i];
+                if (col_alive[c]) col_wt[c]++;
+            }
+            for (uint32_t k = 0; k < fb.qcb_len; k++) {
+                if ((rel->qc_mask & (1ULL << k)) && col_alive[qc_base + k]) {
+                    col_wt[qc_base + k]++;
+                }
+            }
+        }
+
+        /* Drop empty columns */
+        for (uint32_t c = 0; c < ncols; c++) {
+            if (col_alive[c] && col_wt[c] == 0) {
+                col_alive[c] = 0;
+                changed = true;
+            }
+        }
+
+        /* Drop rows containing any singleton column (weight == 1) */
+        for (uint32_t r = 0; r < rs.len; r++) {
+            if (!row_alive[r]) continue;
+            const hpcsf_gnfs_rel *rel = &rs.rels[r];
+            bool drop = (rel->r_neg && col_alive[0] && col_wt[0] == 1);
+            for (uint32_t i = 0; !drop && i < rel->rfb_n; i++) {
+                uint32_t c = 1u + rel->rfb_idx[i];
+                if (col_alive[c] && col_wt[c] == 1) drop = true;
+            }
+            for (uint32_t i = 0; !drop && i < rel->afb_n; i++) {
+                uint32_t c = afb_base + rel->afb_idx[i];
+                if (col_alive[c] && col_wt[c] == 1) drop = true;
+            }
+            for (uint32_t k = 0; !drop && k < fb.qcb_len; k++) {
+                if ((rel->qc_mask & (1ULL << k)) &&
+                    col_alive[qc_base + k] &&
+                    col_wt[qc_base + k] == 1) {
+                    drop = true;
+                }
+            }
+            if (drop) {
+                row_alive[r] = 0;
+                nactive--;
+                changed = true;
+            }
+        }
+    }
+
+    uint32_t ncols_eff = 0;
+    for (uint32_t c = 0; c < ncols; c++) {
+        col_map[c] = col_alive[c] ? ncols_eff++ : UINT32_MAX;
+    }
+    if (cfg.verbose) {
+        printf("[LA] Singleton filter: %ux%u -> %ux%u\n", rs.len, ncols, nactive, ncols_eff);
+        fflush(stdout);
+    }
+
+    free(col_alive);
+    free(col_wt);
+
+    if (nactive == 0 || ncols_eff == 0) {
+        free(row_alive);
+        free(col_map);
+        hpcsf_gnfs_rel_set_free(&rs);
+        hpcsf_gnfs_fb_free(&fb);
+        return false;
+    }
+
+    /* 5. Build compact sparse CSR matrix for shared 64-wide Block Lanczos */
+    uint32_t *row_map = (uint32_t *)malloc((size_t)nactive * sizeof(uint32_t));
     hpcsf_sparse_mat sm;
-    sm.nrows = rs.len;
-    sm.ncols = ncols;
-    sm.col_off = (uint32_t *)malloc((size_t)(rs.len + 1u) * sizeof(uint32_t));
+    sm.nrows = nactive;
+    sm.ncols = ncols_eff;
+    sm.col_off = (uint32_t *)malloc((size_t)(nactive + 1u) * sizeof(uint32_t));
+
     size_t nnz_est = 0;
     for (uint32_t r = 0; r < rs.len; r++) {
+        if (!row_alive[r]) continue;
         nnz_est += (rs.rels[r].r_neg ? 1u : 0u);
         nnz_est += rs.rels[r].rfb_n;
         nnz_est += rs.rels[r].afb_n;
         nnz_est += fb.qcb_len;
     }
     sm.col_idx = (uint32_t *)malloc(nnz_est * sizeof(uint32_t));
-    if (!sm.col_off || !sm.col_idx) {
+    if (!row_map || !sm.col_off || !sm.col_idx) {
+        free(row_map);
+        free(row_alive);
+        free(col_map);
         hpcsf_spmat_free(&sm);
         hpcsf_gnfs_rel_set_free(&rs);
         hpcsf_gnfs_fb_free(&fb);
@@ -96,25 +200,36 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     }
 
     size_t pos = 0;
-    uint32_t afb_base = 1u + fb.rfb_len;
-    uint32_t qc_base = afb_base + fb.afb_len;
+    uint32_t ar = 0;
     for (uint32_t r = 0; r < rs.len; r++) {
-        sm.col_off[r] = (uint32_t)pos;
+        if (!row_alive[r]) continue;
+        row_map[ar] = r;
+        sm.col_off[ar] = (uint32_t)pos;
         const hpcsf_gnfs_rel *rel = &rs.rels[r];
-        if (rel->r_neg) sm.col_idx[pos++] = 0u;
+
+        if (rel->r_neg && col_map[0] != UINT32_MAX) {
+            sm.col_idx[pos++] = col_map[0];
+        }
         for (uint32_t i = 0; i < rel->rfb_n; i++) {
-            sm.col_idx[pos++] = 1u + rel->rfb_idx[i];
+            uint32_t mc = col_map[1u + rel->rfb_idx[i]];
+            if (mc != UINT32_MAX) sm.col_idx[pos++] = mc;
         }
         for (uint32_t i = 0; i < rel->afb_n; i++) {
-            sm.col_idx[pos++] = afb_base + rel->afb_idx[i];
+            uint32_t mc = col_map[afb_base + rel->afb_idx[i]];
+            if (mc != UINT32_MAX) sm.col_idx[pos++] = mc;
         }
         for (uint32_t k = 0; k < fb.qcb_len; k++) {
             if (rel->qc_mask & (1ULL << k)) {
-                sm.col_idx[pos++] = qc_base + k;
+                uint32_t mc = col_map[qc_base + k];
+                if (mc != UINT32_MAX) sm.col_idx[pos++] = mc;
             }
         }
+        ar++;
     }
-    sm.col_off[rs.len] = (uint32_t)pos;
+    sm.col_off[nactive] = (uint32_t)pos;
+
+    free(row_alive);
+    free(col_map);
 
     uint64_t valid = 0;
     uint64_t *sol = hpcsf_block_lanczos(&sm, &valid, cfg.verbose);
@@ -122,14 +237,14 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
 
     bool found = false;
     if (sol && valid) {
-        uint32_t *dep = (uint32_t *)malloc((size_t)rs.len * sizeof(uint32_t));
+        uint32_t *dep = (uint32_t *)malloc((size_t)nactive * sizeof(uint32_t));
         if (dep) {
             for (int bit = 0; bit < 64 && !found; bit++) {
                 uint64_t mask = 1ULL << bit;
                 if (!(valid & mask)) continue;
                 uint32_t ndep = 0;
-                for (uint32_t r = 0; r < rs.len; r++) {
-                    if (sol[r] & mask) dep[ndep++] = r;
+                for (uint32_t r = 0; r < nactive; r++) {
+                    if (sol[r] & mask) dep[ndep++] = row_map[r];
                 }
                 if (ndep == 0) continue;
                 found = hpcsf_gnfs_extract_factor(factor_out, n, &poly, &fb, pt, &rs, dep, ndep);
@@ -138,6 +253,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         }
     }
     free(sol);
+    free(row_map);
 
     if (cfg.verbose) {
         printf("[GNFS] finished in %.3fs (found=%s)\n", hpcsf_now_sec() - t0, found ? "yes" : "no");

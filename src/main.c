@@ -4,6 +4,7 @@
 #include "ecm.h"
 #include "ecm_gpu.h"
 #include "siqs.h"
+#include "gnfs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +23,7 @@ typedef struct {
     int threads;
     bool verbose;
     bool use_gpu;
-    const char *method; /* "auto", "rho", "ecm", "siqs", "gpu-ecm" */
+    const char *method; /* "auto", "rho", "ecm", "siqs", "gnfs", "gpu-ecm" */
     uint32_t ecm_b1;
     uint32_t ecm_curves;
 } CliOpts;
@@ -77,6 +78,21 @@ static bool _hpcsf_find_one_split(hpcsf_value *f, const hpcsf_value *n, const hp
         hpcsf_siqs_params sp = { opts->threads, opts->verbose, 0.0 };
         hpcsf_siqs_stats st;
         return hpcsf_factor_siqs(f, n, pt, &sp, &st);
+    }
+    if (strcmp(opts->method, "gnfs") == 0) {
+        hpcsf_gnfs_params gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.degree = 0;       /* auto (3 for <= 180 bits) */
+        gp.br = 1500;
+        gp.ba = 1500;
+        gp.n_qc = 32;
+        gp.sieve_a = 32768;
+        gp.b_max = 3000;
+        gp.skip_p = 2;
+        gp.r_slack = 48;
+        gp.a_slack = 64;
+        gp.verbose = opts->verbose;
+        return hpcsf_gnfs_factor(f, n, pt, &gp);
     }
 
     /* -------- Auto hybrid pipeline -------- */
@@ -398,7 +414,13 @@ static int _hpcsf_run_tests(const hpcsf_prime_table *pt, int threads) {
         _hpcsf_check(ok, "SIQS 2LP cofactor splitter & cycle graph");
     }
 
-    /* 19. GPU probe */
+    /* 19. GNFS poly selection + factor base + QC self-test */
+    {
+        bool ok = hpcsf_gnfs_selftest();
+        _hpcsf_check(ok, "GNFS poly selection, factor bases & QC");
+    }
+
+    /* 20. GPU probe */
     hpcsf_gpu_info gi;
     if (hpcsf_ecm_gpu_probe(&gi)) {
         printf("  [INFO] GPU detected: %s (%s, %u CUs, %llu MB)\n",
@@ -481,7 +503,7 @@ static void _hpcsf_print_usage(void) {
     printf("  -t <num>                 Worker threads (default: logical CPUs)\n");
     printf("  -v                       Verbose progress logging\n");
     printf("  --no-gpu                 Disable OpenCL GPU ECM acceleration\n");
-    printf("  --method <m>             auto | rho | ecm | siqs | gpu-ecm\n");
+    printf("  --method <m>             auto | rho | ecm | siqs | gnfs | gpu-ecm\n");
     printf("  --b1 <val>               ECM Stage 1 bound override\n");
     printf("  --curves <val>           ECM curve count override\n");
 }

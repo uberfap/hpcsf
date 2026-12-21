@@ -10,8 +10,8 @@
 extern "C" {
 #endif
 
-/* Maximum supported integer width: 64 limbs * 64 bits = 4096 bits (~1233 decimal digits) */
-#define HPCSF_MAX_LIMBS 64
+/* Maximum supported integer width: 128 limbs * 64 bits = 8192 bits */
+#define HPCSF_MAX_LIMBS 128
 #define HPCSF_MAX_BITS  (HPCSF_MAX_LIMBS * 64)
 
 typedef struct {

@@ -52,7 +52,7 @@ void hpcsf_gnfs_rational_norm(hpcsf_value *out, bool *is_neg,
                               const hpcsf_gnfs_poly *poly,
                               int64_t a, uint32_t b);
 
-/* Compute algebraic norm |(-b)^d * f(-a/b)| = |sum c_i * a^i * (-b)^(d-i)|. */
+/* Compute algebraic norm |b^d * f(a/b)| = |sum c_i * a^i * b^(d-i)|. */
 void hpcsf_gnfs_algebraic_norm(hpcsf_value *out,
                                const hpcsf_gnfs_poly *poly,
                                int64_t a, uint32_t b);

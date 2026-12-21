@@ -52,7 +52,7 @@ void hpcsf_gnfs_algebraic_norm(hpcsf_value *out,
         hpcsf_mul_u64(&b_pow[i], &b_pow[i - 1], (uint64_t)b);
     }
 
-    /* Evaluate sum_{i=0}^{d} coeff[i] * a^i * (-b)^(d-i) */
+    /* Evaluate sum_{i=0}^{d} coeff[i] * a^i * b^(d-i) */
     hpcsf_value sum, a_pow, term, tmp;
     hpcsf_zero(&sum);
     bool sum_neg = false;
@@ -62,7 +62,7 @@ void hpcsf_gnfs_algebraic_norm(hpcsf_value *out,
         if (!hpcsf_is_zero(&poly->coeff[i])) {
             bool t_neg = false;
             if (a_neg && (i & 1)) t_neg = !t_neg;
-            if (((d - i) & 1))    t_neg = !t_neg; /* (-b)^(d-i) */
+
 
             hpcsf_mul(&tmp, &poly->coeff[i], &a_pow);
             hpcsf_mul(&term, &tmp, &b_pow[d - i]);
@@ -95,10 +95,17 @@ static bool _trial_div_rfb(hpcsf_value *v, const hpcsf_gnfs_fb *fb,
 }
 
 static bool _trial_div_afb(hpcsf_value *v, const hpcsf_gnfs_fb *fb,
+                           const hpcsf_gnfs_poly *poly, int64_t a, uint32_t b,
                            uint32_t *idx_buf, uint32_t *out_n) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < fb->afb_len; i++) {
         uint32_t p = fb->afb[i].p;
+        int64_t am = a % (int64_t)p;
+        if (am < 0) am += p;
+        uint64_t br = hpcsf_u64_mulmod(b, fb->afb[i].r, p);
+        if ((uint64_t)am != br) continue;
+        /* Require a simple root for this norm-to-ideal valuation shortcut. */
+        if (hpcsf_gnfs_poly_deriv_mod_u64(poly, fb->afb[i].r, p) == 0) continue;
         if (hpcsf_mod_u64(v, p) == 0) {
             uint32_t e = 0;
             do {
@@ -113,7 +120,7 @@ static bool _trial_div_afb(hpcsf_value *v, const hpcsf_gnfs_fb *fb,
     return hpcsf_is_one(v);
 }
 
-static uint64_t _compute_qc_mask(const hpcsf_gnfs_fb *fb, int64_t a, uint32_t b) {
+static bool _compute_qc_mask(const hpcsf_gnfs_fb *fb, int64_t a, uint32_t b, uint64_t *out) {
     uint64_t mask = 0;
     for (uint32_t k = 0; k < fb->qcb_len; k++) {
         uint64_t q = fb->qcb[k].q;
@@ -122,11 +129,13 @@ static uint64_t _compute_qc_mask(const hpcsf_gnfs_fb *fb, int64_t a, uint32_t b)
         if (am < 0) am += (int64_t)q;
         uint64_t bs = hpcsf_u64_mulmod((uint64_t)b, s, q);
         uint64_t val = ((uint64_t)am >= bs) ? ((uint64_t)am - bs) : ((uint64_t)am + q - bs);
-        if (val != 0 && hpcsf_u64_legendre(val, q) == -1) {
+        if (val == 0) return false;
+        if (hpcsf_u64_legendre(val, q) == -1) {
             mask |= (1ULL << k);
         }
     }
-    return mask;
+    *out = mask;
+    return true;
 }
 
 static bool _rel_set_push(hpcsf_gnfs_rel_set *rs,
@@ -195,14 +204,14 @@ bool hpcsf_gnfs_line_sieve(hpcsf_gnfs_rel_set *out,
             }
         }
 
-        /* Algebraic sieve: a == -b*r (mod p) */
+        /* Algebraic sieve: a == b*r (mod p) */
         for (uint32_t i = 0; i < fb->afb_len; i++) {
             uint32_t p = fb->afb[i].p;
             if (p < skip_p) continue;
             uint32_t r = fb->afb[i].r;
             uint8_t lp = fb->afb[i].logp;
             uint64_t br = hpcsf_u64_mulmod((uint64_t)b, (uint64_t)r, (uint64_t)p);
-            int64_t target = (br == 0) ? 0 : (int64_t)(p - br);
+            int64_t target = (int64_t)br;
             int64_t off = (target + (int64_t)A) % (int64_t)p;
             if (off < 0) off += (int64_t)p;
             for (uint32_t pos = (uint32_t)off; pos < width; pos += p) {
@@ -236,9 +245,10 @@ bool hpcsf_gnfs_line_sieve(hpcsf_gnfs_rel_set *out,
             hpcsf_gnfs_algebraic_norm(&an, poly, a, b);
             if (hpcsf_is_zero(&an)) continue;
             uint32_t a_n = 0;
-            if (!_trial_div_afb(&an, fb, a_idx, &a_n)) continue;
+            if (!_trial_div_afb(&an, fb, poly, a, b, a_idx, &a_n)) continue;
 
-            uint64_t qc = _compute_qc_mask(fb, a, b);
+            uint64_t qc;
+            if (!_compute_qc_mask(fb, a, b, &qc)) continue;
             if (!_rel_set_push(out, a, b, r_neg, qc, r_idx, r_n, a_idx, a_n)) {
                 free(rsieve); free(asieve); free(r_idx); free(a_idx);
                 return false;

@@ -23,15 +23,12 @@ bool hpcsf_gnfs_rational_sqrt(hpcsf_value *out_x,
                               const uint32_t *rel_indices,
                               uint32_t n_rels);
 
-/* Compute the algebraic side square root mod N using Couveignes' method
- * over inert primes p where f(x) is irreducible mod p, then reconstructs
- * via CRT (Garner's algorithm) and evaluates at m mod N.
- *
- * For non-monic f(x) with leading coefficient c_d, both sides are multiplied
- * by f'(m) to clear denominators (handled inside hpcsf_gnfs_extract_factor). */
+/* Lift a root of f'(x)^2 * prod(a_i - b_i*x) at an inert prime,
+ * center the coefficients, verify at a fresh prime, and evaluate at m mod N. */
 bool hpcsf_gnfs_algebraic_sqrt(hpcsf_value *out_y,
                                const hpcsf_value *n,
                                const hpcsf_gnfs_poly *poly,
+                               const hpcsf_gnfs_fb *fb,
                                const hpcsf_prime_table *pt,
                                const hpcsf_gnfs_rel_set *rs,
                                const uint32_t *rel_indices,
