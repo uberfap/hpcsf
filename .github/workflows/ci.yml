@@ -24,11 +24,15 @@ jobs:
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /O2 /Oi /Ot /GL /arch:AVX2 /W4 /D_CRT_SECURE_NO_WARNINGS /Fe:build\hpcsf.exe /Fo:build\ src\main.c src\bigint.c src\modmath.c src\trial_rho.c src\ecm.c src\ecm_gpu.c src\siqs.c /link /LTCG
+          cl /nologo /O2 /Oi /Ot /GL /arch:AVX2 /W4 /D_CRT_SECURE_NO_WARNINGS /Fe:build\hpcsf.exe /Fo:build\ src\main.c src\bigint.c src\modmath.c src\trial_rho.c src\ecm.c src\ecm_gpu.c src\linalg.c src\siqs.c src\gnfs_poly.c src\gnfs_fb.c src\gnfs_sieve.c src\gnfs_sqrt.c src\gnfs.c /link /LTCG
 
       - name: Run test suite
         shell: cmd
         run: build\hpcsf.exe --test
+
+      - name: GNFS 80-bit CRT and Hensel parity
+        shell: cmd
+        run: build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 1000000000100000000002379
 
       - name: Run GPU probe
         shell: cmd
