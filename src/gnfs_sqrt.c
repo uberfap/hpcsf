@@ -1,5 +1,6 @@
 #include "gnfs_sqrt.h"
 #include "modmath.h"
+#include "gnfs_field.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,134 +70,6 @@ bool hpcsf_gnfs_rational_sqrt(hpcsf_value *out_x,
 /* --------------------------------------------------------------------------
  * Finite field polynomial arithmetic in F_p[x] / (f(x)) for Couveignes sqrt
  * -------------------------------------------------------------------------- */
-typedef struct {
-    int deg;
-    uint64_t c[HPCSF_GNFS_MAX_DEG + 1];
-} gf_poly;
-
-static void _gf_trim(gf_poly *a) {
-    while (a->deg >= 0 && a->c[a->deg] == 0) a->deg--;
-}
-
-static uint64_t _gf_add(uint64_t a, uint64_t b, uint64_t p) {
-    uint64_t s = a + b;
-    return (s >= p) ? s - p : s;
-}
-
-static uint64_t _gf_sub(uint64_t a, uint64_t b, uint64_t p) {
-    return (a >= b) ? a - b : a + p - b;
-}
-
-static void _gf_mod(gf_poly *a, const gf_poly *m, uint64_t p) {
-    _gf_trim(a);
-    if (a->deg < m->deg) return;
-    uint64_t inv_lc = hpcsf_u64_modinv(m->c[m->deg], p);
-    while (a->deg >= m->deg) {
-        int sh = a->deg - m->deg;
-        uint64_t coef = hpcsf_u64_mulmod(a->c[a->deg], inv_lc, p);
-        for (int i = 0; i <= m->deg; i++) {
-            uint64_t t = hpcsf_u64_mulmod(coef, m->c[i], p);
-            a->c[i + sh] = _gf_sub(a->c[i + sh], t, p);
-        }
-        a->c[a->deg] = 0;
-        _gf_trim(a);
-    }
-}
-
-static void _gf_mulmod(gf_poly *out, const gf_poly *a, const gf_poly *b,
-                       const gf_poly *m, uint64_t p) {
-    uint64_t tmp[2 * HPCSF_GNFS_MAX_DEG + 2];
-    memset(tmp, 0, sizeof(tmp));
-    for (int i = 0; i <= a->deg; i++) {
-        if (a->c[i] == 0) continue;
-        for (int j = 0; j <= b->deg; j++) {
-            uint64_t prod = hpcsf_u64_mulmod(a->c[i], b->c[j], p);
-            tmp[i + j] = _gf_add(tmp[i + j], prod, p);
-        }
-    }
-    int deg = (a->deg >= 0 && b->deg >= 0) ? (a->deg + b->deg) : -1;
-    uint64_t inv_lc = hpcsf_u64_modinv(m->c[m->deg], p);
-    while (deg >= m->deg) {
-        if (tmp[deg] != 0) {
-            uint64_t coef = hpcsf_u64_mulmod(tmp[deg], inv_lc, p);
-            int sh = deg - m->deg;
-            for (int i = 0; i <= m->deg; i++) {
-                uint64_t t = hpcsf_u64_mulmod(coef, m->c[i], p);
-                tmp[i + sh] = _gf_sub(tmp[i + sh], t, p);
-            }
-            tmp[deg] = 0;
-        }
-        deg--;
-    }
-    memset(out, 0, sizeof(*out));
-    out->deg = deg;
-    for (int i = 0; i <= deg; i++) out->c[i] = tmp[i];
-    _gf_trim(out);
-}
-
-static void _gf_powmod(gf_poly *out, const gf_poly *base, const hpcsf_value *exp,
-                       const gf_poly *m, uint64_t p) {
-    gf_poly res, cur;
-    memset(&res, 0, sizeof(res));
-    res.deg = 0;
-    res.c[0] = 1;
-    cur = *base;
-    _gf_mod(&cur, m, p);
-    int nbits = hpcsf_bitlen(exp);
-    for (int i = 0; i < nbits; i++) {
-        if (hpcsf_get_bit(exp, i)) {
-            _gf_mulmod(&res, &res, &cur, m, p);
-        }
-        if (i + 1 < nbits) {
-            _gf_mulmod(&cur, &cur, &cur, m, p);
-        }
-    }
-    *out = res;
-}
-
-static void _gf_gcd(gf_poly *out, gf_poly a, gf_poly b, uint64_t p) {
-    _gf_trim(&a);
-    _gf_trim(&b);
-    while (b.deg >= 0) {
-        _gf_mod(&a, &b, p);
-        gf_poly t = a; a = b; b = t;
-    }
-    if (a.deg >= 0 && a.c[a.deg] != 1) {
-        uint64_t inv = hpcsf_u64_modinv(a.c[a.deg], p);
-        for (int i = 0; i <= a.deg; i++) {
-            a.c[i] = hpcsf_u64_mulmod(a.c[i], inv, p);
-        }
-    }
-    *out = a;
-}
-
-/* Rabin irreducibility test for f(x) in F_p[x] */
-static bool _gf_is_irreducible(const gf_poly *f, uint64_t p) {
-    int d = f->deg;
-    if (d <= 0) return false;
-    if (d == 1) return true;
-
-    gf_poly xpoly;
-    memset(&xpoly, 0, sizeof(xpoly));
-    xpoly.deg = 1;
-    xpoly.c[1] = 1;
-
-    gf_poly h = xpoly;
-    hpcsf_value pv;
-    hpcsf_set_u64(&pv, p);
-    for (int k = 1; k <= d / 2; k++) {
-        _gf_powmod(&h, &h, &pv, f, p);
-        gf_poly diff = h;
-        if (diff.deg < 1) diff.deg = 1;
-        diff.c[1] = _gf_sub(diff.c[1], 1, p);
-        _gf_trim(&diff);
-        gf_poly g;
-        _gf_gcd(&g, *f, diff, p);
-        if (g.deg > 0) return false;
-    }
-    return true;
-}
-
 /* Field norm N_{F_{p^d}/F_p}(a) = a^((p^d - 1)/(p - 1)) in F_p */
 static uint64_t _gf_norm(const gf_poly *a, const gf_poly *f, uint64_t p) {
     int d = f->deg;
@@ -374,17 +247,16 @@ static void _gf_dependency(gf_poly *alpha, gf_poly *fp, const gf_poly *f,
     _gf_mulmod(alpha, alpha, &fp2, f, p);
 }
 
-static void _gf_poly_at_prime(gf_poly *f, const hpcsf_gnfs_poly *poly, uint32_t p) {
-    memset(f, 0, sizeof(*f));
-    f->deg = poly->degree;
-    for (int i = 0; i <= f->deg; i++) f->c[i] = hpcsf_mod_u64(&poly->coeff[i], p);
-}
+#define HENSEL_MIN_PRIME 10000u
+#define HENSEL_MAX_PRIME 40000u
+#define HENSEL_QR_SAMPLES 32
 
 #define CRT_BATCH 128
 #define CRT_MAX_THREADS 32
 
 typedef struct {
     uint32_t prime;
+    bool inert;
     int status; /* 0 = not usable, 1 = aligned root, -1 = inconsistent dependency */
     gf_poly root;
 } crt_prime_result;
@@ -406,6 +278,7 @@ static void _crt_prime(crt_batch *batch, crt_prime_result *result) {
     gf_poly f, alpha, fp, sq;
     _gf_poly_at_prime(&f, batch->poly, p);
     if (!_gf_is_irreducible(&f, p)) return;
+    result->inert = true;
     _gf_dependency(&alpha, &fp, &f, batch->poly, batch->rs,
                    batch->indices, batch->count, p);
     if (alpha.deg < 0) return; /* prime dividing the product: sign is ambiguous */
@@ -554,18 +427,20 @@ static bool _gnfs_sqrt_crt(hpcsf_value *out, const hpcsf_value *n,
     uint64_t *half_exps = (uint64_t *)calloc(fb->afb_len ? fb->afb_len : 1, sizeof(uint64_t));
     if (!half_exps) return false;
     if (!_crt_norm_exponents(half_exps, poly, fb, rs, indices, count)) {
+        printf("[sqrt-crt] rejected dep=%u: invalid norm exponents\n", count);
         free(half_exps);
         return false;
     }
 
     size_t cursor = pt->count;
-    unsigned used = 0, stable = 0;
+    unsigned used = 0, stable = 0, inert = 0;
     uint64_t known_bits = 0;
     hpcsf_value M, res[HPCSF_GNFS_MAX_DEG], mag[HPCSF_GNFS_MAX_DEG];
     bool neg[HPCSF_GNFS_MAX_DEG];
     hpcsf_set_u64(&M, 1);
     for (int i = 0; i < d; i++) hpcsf_zero(&res[i]);
     bool ok = false;
+    const char *failure = "prime table exhausted";
     while (cursor && !ok) {
         crt_prime_result results[CRT_BATCH] = {0};
         LONG size = 0;
@@ -579,7 +454,8 @@ static bool _gnfs_sqrt_crt(hpcsf_value *out, const hpcsf_value *n,
         _crt_run_batch(&batch, threads);
         for (LONG k = 0; k < size; k++) {
             const crt_prime_result *r = &results[k];
-            if (r->status < 0) goto done;
+            if (r->inert) inert++;
+            if (r->status < 0) { failure = "field square root or norm mismatch"; goto done; }
             if (!r->status) continue;
             uint32_t p = r->prime;
             _crt_center(mag, neg, res, &M, d);
@@ -593,9 +469,9 @@ static bool _gnfs_sqrt_crt(hpcsf_value *out, const hpcsf_value *n,
              * capacity before updating the coefficients, which remain < M*p. */
             hpcsf_value pv, next_M, term;
             hpcsf_set_u64(&pv, p);
-            if (!hpcsf_mul(&next_M, &M, &pv)) goto done;
+            if (!hpcsf_mul(&next_M, &M, &pv)) { failure = "CRT modulus capacity"; goto done; }
             uint64_t inv = hpcsf_u64_modinv(hpcsf_mod_u64(&M, p), p);
-            if (!inv) goto done;
+            if (!inv) { failure = "CRT modulus inverse"; goto done; }
             for (int i = 0; i < d; i++) {
                 uint64_t t = _gf_sub(r->root.c[i], hpcsf_mod_u64(&res[i], p), p);
                 t = hpcsf_u64_mulmod(t, inv, p);
@@ -635,6 +511,11 @@ static bool _gnfs_sqrt_crt(hpcsf_value *out, const hpcsf_value *n,
         }
     }
 done:
+    if (!ok) {
+        if (!inert) failure = "no inert primes in table";
+        printf("[sqrt-crt] failed dep=%u: %s (inert=%u used=%u stable=%u)\n",
+               count, failure, inert, used, stable);
+    }
     free(half_exps);
     return ok;
 }
@@ -741,12 +622,12 @@ static bool _gnfs_sqrt_hensel(hpcsf_value *out_y,
     memset(&prod_test, 0, sizeof(prod_test));
 
     int checked = 0, qr_ok = 0;
-    const int target_qr = 32;
+    const int target_qr = HENSEL_QR_SAMPLES;
 
     for (size_t pi = pt->count; pi > 0 && checked <= target_qr; pi--) {
         uint32_t cand = pt->primes[pi - 1];
-        if (cand > 40000) continue;
-        if (cand < 10000) break;
+        if (cand > HENSEL_MAX_PRIME) continue;
+        if (cand < HENSEL_MIN_PRIME) break;
 
         gf_poly f_c, fp_c, prod_c, r0_c, fp2_c, term;
         memset(&f_c, 0, sizeof(f_c));
@@ -783,6 +664,7 @@ static bool _gnfs_sqrt_hensel(hpcsf_value *out_y,
         _gf_mulmod(&fp2_c, &fp_c, &fp_c, &f_c, cand);
         _gf_mulmod(&prod_c, &prod_c, &fp2_c, &f_c, cand);
 
+        if (prod_c.deg < 0) continue; /* nonunit: not a QR rejection */
         if (checked == target_qr) {
             p_test = cand;
             f_test = f_c;
@@ -806,9 +688,15 @@ static bool _gnfs_sqrt_hensel(hpcsf_value *out_y,
     }
 
     int tested_qr = (checked > target_qr) ? target_qr : checked;
-    if (qr_ok < tested_qr || p == 0 || p_test == 0) {
+    if (qr_ok < tested_qr) {
         printf("[sqrt-hensel] rejected non-square dep=%u (%d/%d inert primes QR)\n",
                n_rels, qr_ok, tested_qr);
+        return false;
+    }
+
+    if (p == 0 || p_test == 0) {
+        printf("[sqrt-hensel] insufficient usable inert primes dep=%u (%d/%d required)\n",
+               n_rels, checked, target_qr + 1);
         return false;
     }
 
@@ -1032,6 +920,34 @@ static bool _gnfs_sqrt_hensel(hpcsf_value *out_y,
     return true;
 }
 
+/* The Hensel backend requires 32 nonzero QR samples and one fresh prime.
+ * Check field availability once before collecting relations. CRT also
+ * requires inert primes; one is only a minimum admission check, not a
+ * guarantee of sufficient reconstruction/certification capacity. */
+bool hpcsf_gnfs_sqrt_preflight(const hpcsf_gnfs_poly *poly, const hpcsf_prime_table *pt,
+                                hpcsf_gnfs_sqrt_mode mode, bool verbose) {
+    if (!poly || !pt || poly->degree < 2 || poly->degree > HPCSF_GNFS_MAX_DEG ||
+        !hpcsf_is_one(&poly->coeff[poly->degree])) return false;
+    if (mode == HPCSF_GNFS_SQRT_AUTO)
+        mode = (poly->degree & 1) ? HPCSF_GNFS_SQRT_CRT : HPCSF_GNFS_SQRT_HENSEL;
+    if ((mode == HPCSF_GNFS_SQRT_CRT || mode == HPCSF_GNFS_SQRT_VERIFY) &&
+        !(poly->degree & 1)) {
+        if (verbose) printf("[GNFS] CRT requires odd polynomial degree\n");
+        return false;
+    }
+    bool hensel = mode == HPCSF_GNFS_SQRT_HENSEL || mode == HPCSF_GNFS_SQRT_VERIFY;
+    unsigned target = hensel ? HENSEL_QR_SAMPLES + 1 : 1, found = 0;
+    for (size_t i = pt->count; i > 0 && found < target; i--) {
+        uint32_t p = pt->primes[i-1];
+        if (p <= 2 || (hensel && p < HENSEL_MIN_PRIME)) break;
+        if (hensel && p > HENSEL_MAX_PRIME) continue;
+        if (hpcsf_gnfs_poly_is_inert(poly, p)) found++;
+    }
+    if (verbose) printf("[GNFS] inert-prime preflight: %u/%u %s\n", found, target,
+                        found == target ? "available" : "unavailable");
+    return found == target;
+}
+
 bool hpcsf_gnfs_algebraic_sqrt_ex(hpcsf_value *out_y, const hpcsf_value *n,
                                   const hpcsf_gnfs_poly *poly, const hpcsf_gnfs_fb *fb,
                                   const hpcsf_prime_table *pt, const hpcsf_gnfs_rel_set *rs,
@@ -1239,6 +1155,30 @@ bool hpcsf_gnfs_sqrt_selftest(void) {
         ok = !_gnfs_sqrt_crt(&reference, &n, &poly, &fb, &pt, &rs, indices, 1, 1);
     }
     hpcsf_gnfs_fb_free(&fb);
+    if (ok) {
+        hpcsf_set_u64(&poly.coeff[0], 7);
+        hpcsf_set_u64(&poly.coeff[1], 12);
+        hpcsf_set_u64(&poly.coeff[2], 6); /* reducible despite nonzero c0 */
+        ok = !hpcsf_gnfs_sqrt_preflight(&poly, &pt, HPCSF_GNFS_SQRT_VERIFY, false);
+    }
+    for (int bits = 96; ok && bits <= 120; bits += 24) {
+        hpcsf_zero(&n); hpcsf_set_bit(&n, bits); hpcsf_sub_u64(&n, &n, 1);
+        ok = hpcsf_gnfs_poly_select_base_m(&poly, &n, 3) &&
+             hpcsf_gnfs_sqrt_preflight(&poly, &pt, HPCSF_GNFS_SQRT_VERIFY, false);
+        if (!ok) break;
+        memset(&fb, 0, sizeof(fb));
+        rel.a = 1; rel.b = 0;
+        ok = _gnfs_sqrt_crt(&serial, &n, &poly, &fb, &pt, &rs, indices, 1, 4) &&
+             _gnfs_sqrt_hensel(&reference, &n, &poly, &fb, &pt, &rs, indices, 1, false);
+        if (ok) {
+            hpcsf_value expected;
+            _eval_poly_deriv_mod_n(&expected, &poly, &poly.m, &n);
+            hpcsf_addmod(&sum, &serial, &reference, &n);
+            ok = hpcsf_cmp(&serial, &reference) == 0 || hpcsf_is_zero(&sum);
+            hpcsf_addmod(&sum, &serial, &expected, &n);
+            ok = ok && (hpcsf_cmp(&serial, &expected) == 0 || hpcsf_is_zero(&sum));
+        }
+    }
     hpcsf_primes_free(&pt);
     return ok;
 }

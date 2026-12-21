@@ -32,6 +32,10 @@ typedef enum {
     HPCSF_GNFS_SQRT_VERIFY
 } hpcsf_gnfs_sqrt_mode;
 
+/* Check availability of inert primes before relation collection. */
+bool hpcsf_gnfs_sqrt_preflight(const hpcsf_gnfs_poly *poly, const hpcsf_prime_table *pt,
+                                hpcsf_gnfs_sqrt_mode mode, bool verbose);
+
 bool hpcsf_gnfs_algebraic_sqrt_ex(hpcsf_value *out_y,
                                   const hpcsf_value *n,
                                   const hpcsf_gnfs_poly *poly,
