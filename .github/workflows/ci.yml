@@ -30,6 +30,10 @@ jobs:
         shell: cmd
         run: build\hpcsf.exe --test
 
+      - name: GNFS 80-bit CRT and Hensel parity
+        shell: cmd
+        run: build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 1000000000100000000002379
+
       - name: Run GPU probe
         shell: cmd
         run: build\hpcsf.exe --gpu-info

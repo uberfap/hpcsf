@@ -247,7 +247,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
                     if (sol[r] & mask) dep[ndep++] = row_map[r];
                 }
                 if (ndep == 0) continue;
-                found = hpcsf_gnfs_extract_factor(factor_out, n, &poly, &fb, pt, &rs, dep, ndep);
+                found = hpcsf_gnfs_extract_factor_ex(factor_out, n, &poly, &fb, pt, &rs, dep, ndep, cfg.sqrt_mode, cfg.sqrt_threads);
             }
             free(dep);
         }

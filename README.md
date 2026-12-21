@@ -24,7 +24,7 @@ Hybrid general-purpose pipeline:
    - **CPU Stage 1 + Stage 2 BSGS** (multi-threaded Win32 workers, Suyama parameterization, early cancellation)
 5. **Independent Verification** — multiplies all extracted prime factors and verifies `prod == N` and primality of every factor.
 
-For balanced semiprimes above ~300 bits, see the deferred [GNFS roadmap](docs/GNFS_PLAN.md).
+The experimental GNFS pipeline is available via `--method gnfs`. See the [GNFS roadmap](docs/GNFS_PLAN.md) for remaining implementation work.
 
 ## Building (Windows / MSVC 2022)
 
@@ -47,7 +47,17 @@ build\hpcsf.exe -t 16 --method siqs <N>
 build\hpcsf.exe --method gpu-ecm --b1 11000 --curves 4096 <N>
 ```
 
-Input `<N>` supports decimal or `0x`-prefixed hexadecimal integers up to 4096 bits.
+Input `<N>` supports decimal or `0x`-prefixed hexadecimal integers up to the configured bigint width.
+
+### Experimental GNFS square-root backends
+
+```bat
+build\hpcsf.exe --method gnfs --gnfs-sqrt crt -t 8 1000000000100000000002379
+build\hpcsf.exe --method gnfs --gnfs-sqrt hensel 1000000000100000000002379
+build\hpcsf.exe --method gnfs --gnfs-sqrt verify 1000000000100000000002379
+```
+
+Auto mode uses norm-aligned multi-prime CRT for odd-degree monic polynomials and the Hensel backend for even degrees. `verify` compares CRT and Hensel roots up to a global sign. CRT evaluates the finite-field square roots independently across Win32 workers, reconstructs the centered coefficients, and certifies the exact polynomial identity using additional distinct primes and an integer coefficient bound. Both paths still require the final square congruence before GCD extraction. CRT reconstruction is limited by the fixed bigint width and available prime table. The current line-sieve implementation is experimental. See [the square-root design and verified 80-bit benchmark](docs/GNFS_SQRT.md).
 
 ## Measured Balanced Semiprime Benchmarks (`v0.1.0-alpha.2`)
 

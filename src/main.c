@@ -26,6 +26,7 @@ typedef struct {
     const char *method; /* "auto", "rho", "ecm", "siqs", "gnfs", "gpu-ecm" */
     uint32_t ecm_b1;
     uint32_t ecm_curves;
+    hpcsf_gnfs_sqrt_mode gnfs_sqrt_mode;
 } CliOpts;
 
 static int _hpcsf_get_default_threads(void) {
@@ -92,6 +93,8 @@ static bool _hpcsf_find_one_split(hpcsf_value *f, const hpcsf_value *n, const hp
         gp.r_slack = 48;
         gp.a_slack = 64;
         gp.verbose = opts->verbose;
+        gp.sqrt_mode = opts->gnfs_sqrt_mode;
+        gp.sqrt_threads = (unsigned)opts->threads;
         return hpcsf_gnfs_factor(f, n, pt, &gp);
     }
 
@@ -418,6 +421,7 @@ static int _hpcsf_run_tests(const hpcsf_prime_table *pt, int threads) {
     {
         bool ok = hpcsf_gnfs_selftest();
         _hpcsf_check(ok, "GNFS poly selection, factor bases & QC");
+        _hpcsf_check(hpcsf_gnfs_sqrt_selftest(), "GNFS CRT exact certificate, Hensel parity & rejection");
     }
 
     /* 20. GPU probe */
@@ -504,6 +508,7 @@ static void _hpcsf_print_usage(void) {
     printf("  -v                       Verbose progress logging\n");
     printf("  --no-gpu                 Disable OpenCL GPU ECM acceleration\n");
     printf("  --method <m>             auto | rho | ecm | siqs | gnfs | gpu-ecm\n");
+    printf("  --gnfs-sqrt <mode>      auto | crt | hensel | verify\n");
     printf("  --b1 <val>               ECM Stage 1 bound override\n");
     printf("  --curves <val>           ECM curve count override\n");
 }
@@ -516,6 +521,7 @@ int main(int argc, char **argv) {
     opts.method = "auto";
     opts.ecm_b1 = 0;
     opts.ecm_curves = 0;
+    opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_AUTO;
 
     bool do_test = false, do_bench = false, do_gpu_info = false;
     const char *num_str = NULL;
@@ -542,6 +548,13 @@ int main(int argc, char **argv) {
             if (opts.threads < 1) opts.threads = 1;
         } else if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
             opts.method = argv[++i];
+        } else if (strcmp(argv[i], "--gnfs-sqrt") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "auto") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_AUTO;
+            else if (strcmp(mode, "crt") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_CRT;
+            else if (strcmp(mode, "hensel") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_HENSEL;
+            else if (strcmp(mode, "verify") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_VERIFY;
+            else { fprintf(stderr, "Unknown GNFS square-root mode: %s\n", mode); return 2; }
         } else if (strcmp(argv[i], "--b1") == 0 && i + 1 < argc) {
             opts.ecm_b1 = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--curves") == 0 && i + 1 < argc) {

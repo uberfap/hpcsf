@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <windows.h>
 
 /* --------------------------------------------------------------------------
  * Rational side: X = prod (a_i - b_i * m) ^ (1/2) mod N
@@ -305,6 +307,337 @@ static void _eval_poly_deriv_mod_n(hpcsf_value *out, const hpcsf_gnfs_poly *poly
     hpcsf_copy(out, &acc);
 }
 
+/* Couveignes CRT: for odd d, Norm(-r) = -Norm(r).  The integer
+ * norm of prod(a-b*x) is a square for a valid dependency.  Its positive
+ * square root is represented by halved factor-base exponents, so it need
+ * not fit in hpcsf_value.  Multiplying by Norm(f') fixes one global sign. */
+static bool _crt_norm_exponents(uint64_t *exps, const hpcsf_gnfs_poly *poly,
+                                const hpcsf_gnfs_fb *fb,
+                                const hpcsf_gnfs_rel_set *rs,
+                                const uint32_t *indices, uint32_t count) {
+    for (uint32_t k = 0; k < count; k++) {
+        const hpcsf_gnfs_rel *rel = &rs->rels[indices[k]];
+        hpcsf_value norm;
+        hpcsf_gnfs_algebraic_norm(&norm, poly, rel->a, rel->b);
+        if (hpcsf_is_zero(&norm)) return false;
+        for (uint32_t i = 0; i < fb->afb_len && !hpcsf_is_one(&norm); i++) {
+            uint32_t p = fb->afb[i].p;
+            int64_t am = rel->a % (int64_t)p;
+            if (am < 0) am += p;
+            if ((uint64_t)am != hpcsf_u64_mulmod(rel->b, fb->afb[i].r, p)) continue;
+            if (hpcsf_gnfs_poly_deriv_mod_u64(poly, fb->afb[i].r, p) == 0) continue;
+            while (hpcsf_mod_u64(&norm, p) == 0) {
+                (void)hpcsf_div_u64(&norm, &norm, p);
+                exps[i]++;
+            }
+        }
+        if (!hpcsf_is_one(&norm)) return false;
+    }
+    for (uint32_t i = 0; i < fb->afb_len; i++) {
+        if (exps[i] & 1u) return false;
+        exps[i] >>= 1;
+    }
+    return true;
+}
+
+static bool _gf_equal(const gf_poly *a, const gf_poly *b) {
+    if (a->deg != b->deg) return false;
+    for (int i = 0; i <= a->deg; i++) if (a->c[i] != b->c[i]) return false;
+    return true;
+}
+
+static void _gf_dependency(gf_poly *alpha, gf_poly *fp, const gf_poly *f,
+                            const hpcsf_gnfs_poly *poly,
+                            const hpcsf_gnfs_rel_set *rs,
+                            const uint32_t *indices, uint32_t count, uint32_t p) {
+    gf_poly term, fp2;
+    memset(alpha, 0, sizeof(*alpha));
+    alpha->c[0] = 1;
+    for (uint32_t k = 0; k < count; k++) {
+        const hpcsf_gnfs_rel *rel = &rs->rels[indices[k]];
+        memset(&term, 0, sizeof(term));
+        int64_t am = rel->a % (int64_t)p;
+        if (am < 0) am += p;
+        term.c[0] = (uint64_t)am;
+        uint64_t bm = rel->b % p;
+        term.c[1] = bm ? p - bm : 0;
+        term.deg = 1;
+        _gf_trim(&term);
+        _gf_mulmod(alpha, alpha, &term, f, p);
+    }
+    memset(fp, 0, sizeof(*fp));
+    fp->deg = f->deg - 1;
+    for (int i = 1; i <= f->deg; i++)
+        fp->c[i-1] = hpcsf_u64_mulmod((uint64_t)i, hpcsf_mod_u64(&poly->coeff[i], p), p);
+    _gf_trim(fp);
+    _gf_mulmod(&fp2, fp, fp, f, p);
+    _gf_mulmod(alpha, alpha, &fp2, f, p);
+}
+
+static void _gf_poly_at_prime(gf_poly *f, const hpcsf_gnfs_poly *poly, uint32_t p) {
+    memset(f, 0, sizeof(*f));
+    f->deg = poly->degree;
+    for (int i = 0; i <= f->deg; i++) f->c[i] = hpcsf_mod_u64(&poly->coeff[i], p);
+}
+
+#define CRT_BATCH 128
+#define CRT_MAX_THREADS 32
+
+typedef struct {
+    uint32_t prime;
+    int status; /* 0 = not usable, 1 = aligned root, -1 = inconsistent dependency */
+    gf_poly root;
+} crt_prime_result;
+
+typedef struct {
+    const hpcsf_gnfs_poly *poly;
+    const hpcsf_gnfs_fb *fb;
+    const hpcsf_gnfs_rel_set *rs;
+    const uint32_t *indices;
+    uint32_t count;
+    const uint64_t *half_exps;
+    crt_prime_result *results;
+    LONG size;
+    volatile LONG next;
+} crt_batch;
+
+static void _crt_prime(crt_batch *batch, crt_prime_result *result) {
+    uint32_t p = result->prime;
+    gf_poly f, alpha, fp, sq;
+    _gf_poly_at_prime(&f, batch->poly, p);
+    if (!_gf_is_irreducible(&f, p)) return;
+    _gf_dependency(&alpha, &fp, &f, batch->poly, batch->rs,
+                   batch->indices, batch->count, p);
+    if (alpha.deg < 0) return; /* prime dividing the product: sign is ambiguous */
+    if (!_gf_sqrt(&result->root, &alpha, &f, p)) { result->status = -1; return; }
+    _gf_mulmod(&sq, &result->root, &result->root, &f, p);
+    if (!_gf_equal(&sq, &alpha)) { result->status = -1; return; }
+
+    uint64_t target = _gf_norm(&fp, &f, p);
+    for (uint32_t i = 0; i < batch->fb->afb_len; i++) {
+        if (batch->half_exps[i])
+            target = hpcsf_u64_mulmod(target,
+                hpcsf_u64_powmod(batch->fb->afb[i].p, batch->half_exps[i], p), p);
+    }
+    if (target == 0) return;
+    uint64_t actual = _gf_norm(&result->root, &f, p);
+    if (actual == p - target) {
+        for (int i = 0; i <= result->root.deg; i++)
+            if (result->root.c[i]) result->root.c[i] = p - result->root.c[i];
+    } else if (actual != target) {
+        result->status = -1;
+        return;
+    }
+    result->status = 1;
+}
+
+static DWORD WINAPI _crt_worker(LPVOID arg) {
+    crt_batch *batch = (crt_batch *)arg;
+    for (;;) {
+        LONG i = InterlockedIncrement(&batch->next) - 1;
+        if (i >= batch->size) break;
+        _crt_prime(batch, &batch->results[i]);
+    }
+    return 0;
+}
+
+static void _crt_run_batch(crt_batch *batch, unsigned threads) {
+    HANDLE workers[CRT_MAX_THREADS - 1];
+    DWORD started = 0;
+    for (unsigned i = 1; i < threads && i < (unsigned)batch->size; i++) {
+        HANDLE worker = CreateThread(NULL, 0, _crt_worker, batch, 0, NULL);
+        if (worker) workers[started++] = worker;
+    }
+    _crt_worker(batch);
+    if (started) {
+        WaitForMultipleObjects(started, workers, TRUE, INFINITE);
+        for (DWORD i = 0; i < started; i++) CloseHandle(workers[i]);
+    }
+}
+
+/* Coefficients are represented by unsigned residues in [0,M). */
+static void _crt_center(hpcsf_value *mag, bool *neg, const hpcsf_value *res,
+                         const hpcsf_value *M, int d) {
+    hpcsf_value half;
+    hpcsf_shr(&half, M, 1);
+    for (int i = 0; i < d; i++) {
+        neg[i] = hpcsf_cmp(&res[i], &half) > 0;
+        if (neg[i]) hpcsf_sub(&mag[i], M, &res[i]);
+        else hpcsf_copy(&mag[i], &res[i]);
+    }
+}
+
+static uint64_t _crt_signed_mod(const hpcsf_value *mag, bool neg, uint32_t p) {
+    uint64_t r = hpcsf_mod_u64(mag, p);
+    return neg && r ? p - r : r;
+}
+
+static unsigned _crt_u64_bits(uint64_t x) {
+    unsigned n = 0;
+    while (x) { n++; x >>= 1; }
+    return n;
+}
+
+/* Deterministic coefficient bound. Each linear multiplication in the
+ * power basis increases max |coefficient| by at most
+ * |a| + |b|*(1+max |f_i|). For a general multiplication there are d
+ * terms per convolution coefficient and at most d-1 monic reductions. */
+static uint64_t _crt_difference_bound(const hpcsf_gnfs_poly *poly,
+                                      const hpcsf_gnfs_rel_set *rs,
+                                      const uint32_t *indices, uint32_t count,
+                                      const hpcsf_value *mag) {
+    unsigned fbits = 1, rbits = 0;
+    int d = poly->degree;
+    for (int i = 0; i < d; i++) {
+        unsigned b = (unsigned)hpcsf_bitlen(&poly->coeff[i]);
+        if (b > fbits) fbits = b;
+        b = (unsigned)hpcsf_bitlen(&mag[i]);
+        if (b > rbits) rbits = b;
+    }
+    unsigned dbits = _crt_u64_bits((uint64_t)d);
+    uint64_t mul_extra = dbits + (uint64_t)(d-1)*(fbits+1);
+    uint64_t alpha_bits = 2ULL*(fbits+dbits) + mul_extra;
+    for (uint32_t k = 0; k < count; k++) {
+        const hpcsf_gnfs_rel *rel = &rs->rels[indices[k]];
+        uint64_t abs_a = rel->a < 0 ? (uint64_t)(-(rel->a+1))+1 : (uint64_t)rel->a;
+        unsigned ab = _crt_u64_bits(abs_a), bb = _crt_u64_bits(rel->b)+fbits;
+        alpha_bits += (ab > bb ? ab : bb) + 2ULL;
+    }
+    uint64_t sq_bits = 2ULL*rbits + mul_extra;
+    return (alpha_bits > sq_bits ? alpha_bits : sq_bits) + 1;
+}
+
+/* The reconstructed candidate squares correctly at every CRT prime. Check
+ * more distinct primes, including reducible ones, until their combined
+ * product exceeds a rigorous bound on each coefficient of root^2-alpha.
+ * This certifies equality over Z[x]/(f), without ever forming alpha. */
+static bool _crt_certify(const hpcsf_gnfs_poly *poly,
+                          const hpcsf_prime_table *pt,
+                          const hpcsf_gnfs_rel_set *rs,
+                          const uint32_t *indices, uint32_t count,
+                          const hpcsf_value *mag, const bool *neg,
+                          size_t cursor, uint64_t known_bits, uint64_t *cert_bits,
+                          unsigned *fresh) {
+    uint64_t bound = _crt_difference_bound(poly, rs, indices, count, mag);
+    *fresh = 0;
+    while (known_bits < bound || *fresh < 2) {
+        if (!cursor) return false;
+        uint32_t p = pt->primes[--cursor];
+        if (p <= 2) return false;
+        gf_poly f, alpha, fp, root, sq;
+        _gf_poly_at_prime(&f, poly, p);
+        _gf_dependency(&alpha, &fp, &f, poly, rs, indices, count, p);
+        memset(&root, 0, sizeof(root));
+        root.deg = poly->degree - 1;
+        for (int i = 0; i <= root.deg; i++) root.c[i] = _crt_signed_mod(&mag[i], neg[i], p);
+        _gf_trim(&root);
+        _gf_mulmod(&sq, &root, &root, &f, p);
+        if (!_gf_equal(&sq, &alpha)) return false;
+        known_bits += _crt_u64_bits(p) - 1;
+        (*fresh)++;
+    }
+    *cert_bits = known_bits;
+    return true;
+}
+
+static bool _gnfs_sqrt_crt(hpcsf_value *out, const hpcsf_value *n,
+                            const hpcsf_gnfs_poly *poly, const hpcsf_gnfs_fb *fb,
+                            const hpcsf_prime_table *pt, const hpcsf_gnfs_rel_set *rs,
+                            const uint32_t *indices, uint32_t count, unsigned threads) {
+    if (!out || !n || !poly || !fb || !pt || !rs || !indices || !count) return false;
+    int d = poly->degree;
+    if (d < 3 || d > HPCSF_GNFS_MAX_DEG || !(d & 1) || !hpcsf_is_one(&poly->coeff[d])) return false;
+    for (uint32_t k = 0; k < count; k++) if (indices[k] >= rs->len) return false;
+    if (threads < 1) threads = 1;
+    if (threads > CRT_MAX_THREADS) threads = CRT_MAX_THREADS;
+    double start = hpcsf_now_sec();
+    uint64_t *half_exps = (uint64_t *)calloc(fb->afb_len ? fb->afb_len : 1, sizeof(uint64_t));
+    if (!half_exps) return false;
+    if (!_crt_norm_exponents(half_exps, poly, fb, rs, indices, count)) {
+        free(half_exps);
+        return false;
+    }
+
+    size_t cursor = pt->count;
+    unsigned used = 0, stable = 0;
+    uint64_t known_bits = 0;
+    hpcsf_value M, res[HPCSF_GNFS_MAX_DEG], mag[HPCSF_GNFS_MAX_DEG];
+    bool neg[HPCSF_GNFS_MAX_DEG];
+    hpcsf_set_u64(&M, 1);
+    for (int i = 0; i < d; i++) hpcsf_zero(&res[i]);
+    bool ok = false;
+    while (cursor && !ok) {
+        crt_prime_result results[CRT_BATCH] = {0};
+        LONG size = 0;
+        while (cursor && size < CRT_BATCH) {
+            uint32_t p = pt->primes[--cursor];
+            if (p <= 2) break;
+            results[size++].prime = p;
+        }
+        if (!size) break;
+        crt_batch batch = {poly, fb, rs, indices, count, half_exps, results, size, 0};
+        _crt_run_batch(&batch, threads);
+        for (LONG k = 0; k < size; k++) {
+            const crt_prime_result *r = &results[k];
+            if (r->status < 0) goto done;
+            if (!r->status) continue;
+            uint32_t p = r->prime;
+            _crt_center(mag, neg, res, &M, d);
+            bool matches = used != 0;
+            for (int i = 0; i < d; i++) {
+                if (_crt_signed_mod(&mag[i], neg[i], p) != r->root.c[i]) matches = false;
+            }
+            stable = matches ? stable + 1 : 0;
+
+            /* Mixed-radix update: c += M*((r-c)/M mod p). Check product
+             * capacity before updating the coefficients, which remain < M*p. */
+            hpcsf_value pv, next_M, term;
+            hpcsf_set_u64(&pv, p);
+            if (!hpcsf_mul(&next_M, &M, &pv)) goto done;
+            uint64_t inv = hpcsf_u64_modinv(hpcsf_mod_u64(&M, p), p);
+            if (!inv) goto done;
+            for (int i = 0; i < d; i++) {
+                uint64_t t = _gf_sub(r->root.c[i], hpcsf_mod_u64(&res[i], p), p);
+                t = hpcsf_u64_mulmod(t, inv, p);
+                hpcsf_mul_u64(&term, &M, t);
+                hpcsf_add(&res[i], &res[i], &term);
+            }
+            hpcsf_copy(&M, &next_M);
+            known_bits += _crt_u64_bits(p) - 1;
+            used++;
+
+            if (stable >= 3) {
+                _crt_center(mag, neg, res, &M, d);
+                uint64_t certified_bits = 0;
+                unsigned fresh = 0;
+                if (!_crt_certify(poly, pt, rs, indices, count, mag, neg,
+                                   cursor, known_bits, &certified_bits, &fresh)) {
+                    stable = 0;
+                    continue;
+                }
+                hpcsf_value y, m, c;
+                hpcsf_zero(&y);
+                hpcsf_mod(&m, &poly->m, n);
+                for (int i = d-1; i >= 0; i--) {
+                    hpcsf_mulmod(&y, &y, &m, n);
+                    hpcsf_mod(&c, &mag[i], n);
+                    if (neg[i]) hpcsf_submod(&y, &y, &c, n);
+                    else hpcsf_addmod(&y, &y, &c, n);
+                }
+                hpcsf_copy(out, &y);
+                printf("[sqrt-crt] primes=%u M_bits=%d c_bits=[", used, hpcsf_bitlen(&M));
+                for (int i = 0; i < d; i++) printf("%s%d", i ? "," : "", hpcsf_bitlen(&mag[i]));
+                printf("] fresh=%u certified_bits=%llu exact=Y threads=%u time=%.3fs\n",
+                       fresh, (unsigned long long)certified_bits, threads, hpcsf_now_sec()-start);
+                ok = true;
+                break;
+            }
+        }
+    }
+done:
+    free(half_exps);
+    return ok;
+}
 /* --------------------------------------------------------------------------
  * Big-integer polynomial arithmetic in (Z/M*Z)[x] / (f(x)) for Hensel lift
  * Assumes f(x) is monic (c_d == 1).
@@ -364,15 +697,16 @@ static void _inv2_mod(hpcsf_value *out, const hpcsf_value *M) {
  * Multi-prime Couveignes CRT algebraic square root (Garner's algorithm)
  * and centered coefficient reconstruction.
  * -------------------------------------------------------------------------- */
-bool hpcsf_gnfs_algebraic_sqrt(hpcsf_value *out_y,
+static bool _gnfs_sqrt_hensel(hpcsf_value *out_y,
                                const hpcsf_value *n,
                                const hpcsf_gnfs_poly *poly,
                                const hpcsf_gnfs_fb *fb,
                                const hpcsf_prime_table *pt,
                                const hpcsf_gnfs_rel_set *rs,
                                const uint32_t *rel_indices,
-                               uint32_t n_rels) {
+                               uint32_t n_rels, bool dump_dep) {
     (void)fb;
+    double start = hpcsf_now_sec();
     if (!out_y || !n || !poly || !pt || !rs || !rel_indices || n_rels == 0) {
         return false;
     }
@@ -479,7 +813,7 @@ bool hpcsf_gnfs_algebraic_sqrt(hpcsf_value *out_y,
     }
 
     static bool dumped = false;
-    if (!dumped) {
+    if (dump_dep && !dumped) {
         dumped = true;
         FILE *fp = fopen("dep.txt", "w");
         if (fp) {
@@ -687,17 +1021,49 @@ bool hpcsf_gnfs_algebraic_sqrt(hpcsf_value *out_y,
     for (int i = 0; i < d; i++) {
         printf("%s%d", i ? "," : "", c_bits[i]);
     }
-    printf("] lift=%s a_p=%s r_p=%s fresh=%s\n",
+    printf("] lift=%s a_p=%s r_p=%s fresh=%s time=%.3fs\n",
            lift_ok ? "Y" : "N",
            alpha_p_ok ? "Y" : "N",
            root_p_ok ? "Y" : "N",
-           fresh_ok ? "Y" : "N");
+           fresh_ok ? "Y" : "N", hpcsf_now_sec()-start);
 
     if (!lift_ok || !alpha_p_ok || !root_p_ok || !fresh_ok) return false;
     hpcsf_copy(out_y, &res);
     return true;
 }
 
+bool hpcsf_gnfs_algebraic_sqrt_ex(hpcsf_value *out_y, const hpcsf_value *n,
+                                  const hpcsf_gnfs_poly *poly, const hpcsf_gnfs_fb *fb,
+                                  const hpcsf_prime_table *pt, const hpcsf_gnfs_rel_set *rs,
+                                  const uint32_t *indices, uint32_t count,
+                                  hpcsf_gnfs_sqrt_mode mode, unsigned threads) {
+    if (!out_y || !n || !poly || !fb || !pt || !rs || !indices || !count) return false;
+    if (mode == HPCSF_GNFS_SQRT_AUTO)
+        mode = (poly->degree & 1) ? HPCSF_GNFS_SQRT_CRT : HPCSF_GNFS_SQRT_HENSEL;
+    if (mode == HPCSF_GNFS_SQRT_HENSEL)
+        return _gnfs_sqrt_hensel(out_y, n, poly, fb, pt, rs, indices, count, true);
+    if (mode != HPCSF_GNFS_SQRT_CRT && mode != HPCSF_GNFS_SQRT_VERIFY) return false;
+    hpcsf_value crt;
+    if (!_gnfs_sqrt_crt(&crt, n, poly, fb, pt, rs, indices, count, threads)) return false;
+    if (mode == HPCSF_GNFS_SQRT_VERIFY) {
+        hpcsf_value hensel, sum;
+        if (!_gnfs_sqrt_hensel(&hensel, n, poly, fb, pt, rs, indices, count, true)) return false;
+        hpcsf_addmod(&sum, &crt, &hensel, n);
+        bool agree = hpcsf_cmp(&crt, &hensel) == 0 || hpcsf_is_zero(&sum);
+        printf("[sqrt-verify] CRT/Hensel agreement up to sign=%s\n", agree ? "Y" : "N");
+        if (!agree) return false;
+    }
+    hpcsf_copy(out_y, &crt);
+    return true;
+}
+
+bool hpcsf_gnfs_algebraic_sqrt(hpcsf_value *out_y, const hpcsf_value *n,
+                               const hpcsf_gnfs_poly *poly, const hpcsf_gnfs_fb *fb,
+                               const hpcsf_prime_table *pt, const hpcsf_gnfs_rel_set *rs,
+                               const uint32_t *indices, uint32_t count) {
+    return hpcsf_gnfs_algebraic_sqrt_ex(out_y, n, poly, fb, pt, rs, indices, count,
+                                         HPCSF_GNFS_SQRT_AUTO, 1);
+}
 static void _append_dep_for_python(const hpcsf_gnfs_rel_set *rs,
                                    const uint32_t *rel_indices,
                                    uint32_t n_rels) {
@@ -714,14 +1080,14 @@ static void _append_dep_for_python(const hpcsf_gnfs_rel_set *rs,
     fclose(fp);
 }
 
-bool hpcsf_gnfs_extract_factor(hpcsf_value *factor_out,
+bool hpcsf_gnfs_extract_factor_ex(hpcsf_value *factor_out,
                                const hpcsf_value *n,
                                const hpcsf_gnfs_poly *poly,
                                const hpcsf_gnfs_fb *fb,
                                const hpcsf_prime_table *pt,
                                const hpcsf_gnfs_rel_set *rs,
                                const uint32_t *rel_indices,
-                               uint32_t n_rels) {
+                               uint32_t n_rels, hpcsf_gnfs_sqrt_mode mode, unsigned threads) {
     if (!factor_out || !n || !poly || !fb || !pt || !rs || !rel_indices || n_rels == 0) {
         return false;
     }
@@ -734,7 +1100,7 @@ bool hpcsf_gnfs_extract_factor(hpcsf_value *factor_out,
         printf("[sqrt] rational_sqrt failed (n_rels=%u)\n", n_rels);
         return false;
     }
-    if (!hpcsf_gnfs_algebraic_sqrt(&y, n, poly, fb, pt, rs, rel_indices, n_rels)) {
+    if (!hpcsf_gnfs_algebraic_sqrt_ex(&y, n, poly, fb, pt, rs, rel_indices, n_rels, mode, threads)) {
         printf("[sqrt] algebraic_sqrt failed (n_rels=%u)\n", n_rels);
         return false;
     }
@@ -815,4 +1181,64 @@ bool hpcsf_gnfs_extract_factor(hpcsf_value *factor_out,
     }
 
     return false;
+}
+bool hpcsf_gnfs_extract_factor(hpcsf_value *factor_out, const hpcsf_value *n,
+                               const hpcsf_gnfs_poly *poly, const hpcsf_gnfs_fb *fb,
+                               const hpcsf_prime_table *pt, const hpcsf_gnfs_rel_set *rs,
+                               const uint32_t *indices, uint32_t count) {
+    return hpcsf_gnfs_extract_factor_ex(factor_out, n, poly, fb, pt, rs, indices, count,
+                                        HPCSF_GNFS_SQRT_AUTO, 1);
+}
+/* A known integral square, independent of sieving/linear algebra, plus a
+ * nonsquare and a corrupted candidate. This also exercises two worker counts. */
+bool hpcsf_gnfs_sqrt_selftest(void) {
+    hpcsf_gnfs_poly poly = {0};
+    poly.degree = 3;
+    hpcsf_set_u64(&poly.m, 10);
+    hpcsf_set_u64(&poly.coeff[0], 1);
+    hpcsf_set_u64(&poly.coeff[1], 1);
+    hpcsf_set_u64(&poly.coeff[3], 1);
+    hpcsf_value n;
+    hpcsf_set_u64(&n, 1011);
+    hpcsf_prime_table pt;
+    if (!hpcsf_primes_init(&pt, 40000)) return false;
+    hpcsf_gnfs_fb fb;
+    if (!hpcsf_gnfs_fb_build(&fb, &poly, &pt, 50, 50, 8)) {
+        hpcsf_primes_free(&pt);
+        return false;
+    }
+    hpcsf_gnfs_rel rel = {0};
+    rel.a = 1;
+    rel.b = 1;
+    hpcsf_gnfs_rel_set rs = {0};
+    rs.rels = &rel;
+    rs.len = 1;
+    uint32_t indices[2] = {0, 0};
+    hpcsf_value serial, parallel, reference, sum;
+    bool ok = _gnfs_sqrt_crt(&serial, &n, &poly, &fb, &pt, &rs, indices, 2, 1)
+           && _gnfs_sqrt_crt(&parallel, &n, &poly, &fb, &pt, &rs, indices, 2, 4)
+           && hpcsf_cmp(&serial, &parallel) == 0
+           && _gnfs_sqrt_hensel(&reference, &n, &poly, &fb, &pt, &rs, indices, 2, false);
+    if (ok) {
+        hpcsf_addmod(&sum, &serial, &reference, &n);
+        ok = (hpcsf_cmp(&serial, &reference) == 0 || hpcsf_is_zero(&sum))
+          && (hpcsf_cmp_u64(&serial, 324) == 0 || hpcsf_cmp_u64(&serial, 687) == 0)
+          && !_gnfs_sqrt_crt(&reference, &n, &poly, &fb, &pt, &rs, indices, 1, 1);
+    }
+    if (ok) {
+        hpcsf_value mag[3];
+        bool neg[3] = {false, false, false};
+        for (int i = 0; i < 3; i++) hpcsf_zero(&mag[i]);
+        uint64_t cert_bits;
+        unsigned fresh;
+        ok = !_crt_certify(&poly, &pt, &rs, indices, 2, mag, neg,
+                           pt.count, 0, &cert_bits, &fresh);
+    }
+    if (ok) {
+        rel.a = -1; /* Norm = -1: even valuations cannot justify a global root. */
+        ok = !_gnfs_sqrt_crt(&reference, &n, &poly, &fb, &pt, &rs, indices, 1, 1);
+    }
+    hpcsf_gnfs_fb_free(&fb);
+    hpcsf_primes_free(&pt);
+    return ok;
 }

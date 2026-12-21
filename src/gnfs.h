@@ -25,6 +25,8 @@ typedef struct {
     uint8_t  r_slack;     /* rational threshold slack */
     uint8_t  a_slack;     /* algebraic threshold slack */
     bool     verbose;
+    hpcsf_gnfs_sqrt_mode sqrt_mode; /* zero = automatic */
+    unsigned sqrt_threads; /* 0 = one CRT worker */
 } hpcsf_gnfs_params;
 
 /* Run full GNFS pipeline: poly -> fb -> line sieve -> Block Lanczos -> sqrt.
