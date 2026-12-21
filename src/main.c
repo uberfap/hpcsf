@@ -10,7 +10,7 @@
 #include <string.h>
 #include <windows.h>
 
-#define HPCSF_VERSION "0.1.0-alpha.1"
+#define HPCSF_VERSION "0.1.0-alpha.2"
 #define MAX_FACTORS 128
 
 typedef struct {
@@ -110,8 +110,8 @@ static bool _hpcsf_find_one_split(hpcsf_value *f, const hpcsf_value *n, const hp
         return true;
     }
 
-    /* 5. Balanced/medium semiprimes (<= 220 bits): SIQS excels here */
-    if (bits <= 220) {
+    /* 5. Balanced/medium semiprimes (<= 330 bits): SIQS excels here */
+    if (bits <= 330) {
         hpcsf_siqs_params sp = { opts->threads, opts->verbose, 0.0 };
         hpcsf_siqs_stats st;
         if (hpcsf_factor_siqs(f, n, pt, &sp, &st)) {
@@ -362,7 +362,37 @@ static int _hpcsf_run_tests(const hpcsf_prime_table *pt, int threads) {
         if (ok) printf("         (%.3fs, %u curves)\n", dt, done);
     }
 
-    /* 16. GPU probe */
+    /* 16. Sparse 64-wide GF(2) Block Lanczos self-test (3000 x 2950) */
+    {
+        double t0 = hpcsf_now_sec();
+        bool ok = hpcsf_siqs_selftest_linalg();
+        double dt = hpcsf_now_sec() - t0;
+        _hpcsf_check(ok, "SIQS sparse Block Lanczos 3000x2950 nullspace");
+        if (ok) printf("         (%.3fs)\n", dt);
+    }
+
+    /* 17. Lemire reciprocal root-hit test against exact modulo */
+    {
+        bool ok = true;
+        uint32_t test_ps[] = {3, 5, 7, 11, 13, 1009, 65521, 999983};
+        for (size_t pi = 0; pi < sizeof(test_ps)/sizeof(test_ps[0]) && ok; pi++) {
+            uint32_t tp = test_ps[pi];
+            uint64_t tc = UINT64_MAX / (uint64_t)tp + 1ULL;
+            uint32_t r_vals[] = {0, 1, tp / 2, tp - 1};
+            for (size_t ri = 0; ri < 4 && ok; ri++) {
+                uint32_t tr = r_vals[ri];
+                for (uint32_t pos = 0; pos < 50000; pos += 17) {
+                    uint32_t d = pos + tp - tr;
+                    bool fast = ((uint64_t)d * tc) < tc;
+                    bool exact = (pos % tp == tr);
+                    if (fast != exact) { ok = false; break; }
+                }
+            }
+        }
+        _hpcsf_check(ok, "SIQS fast reciprocal root-hit == exact modulo");
+    }
+
+    /* 18. GPU probe */
     hpcsf_gpu_info gi;
     if (hpcsf_ecm_gpu_probe(&gi)) {
         printf("  [INFO] GPU detected: %s (%s, %u CUs, %llu MB)\n",
@@ -512,7 +542,7 @@ int main(int argc, char **argv) {
 
     hpcsf_prime_table pt;
     double tp0 = hpcsf_now_sec();
-    if (!hpcsf_primes_init(&pt, 1000000)) {
+    if (!hpcsf_primes_init(&pt, 1500000)) {
         fprintf(stderr, "Failed to allocate prime table.\n");
         return 1;
     }

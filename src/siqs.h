@@ -29,6 +29,9 @@ typedef struct {
 bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_prime_table *pt,
                  const hpcsf_siqs_params *params, hpcsf_siqs_stats *stats_out);
 
+/* Self-test for sparse 64-wide GF(2) Block Lanczos linear algebra. */
+bool hpcsf_siqs_selftest_linalg(void);
+
 #ifdef __cplusplus
 }
 #endif
