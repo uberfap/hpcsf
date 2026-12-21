@@ -1,4 +1,5 @@
 #include "siqs.h"
+#include "trial_rho.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,10 @@
 #define SIQS_BLK_SHIFT   15u
 #define SIQS_BLK_SZ      (1u << SIQS_BLK_SHIFT) /* 32768 bytes: fits L1 data cache */
 #define SIQS_BLK_MASK    (SIQS_BLK_SZ - 1u)
-#define SIQS_DENSE_LIMIT 2500u                  /* use dense GE <= 2500 rows, Block Lanczos above */
+#define SIQS_DENSE_LIMIT   2500u                /* use dense GE <= 2500 rows, Block Lanczos above */
+#define SIQS_MAX_LP_CYCLE  64u                  /* cap emitted fundamental cycle length */
+#define SIQS_PAIR_CHUNK    32768u               /* ExpPair arena chunk size (256 KB) */
+#define SIQS_LIMB_CHUNK    32768u               /* uint64_t limb arena chunk size (256 KB) */
 
 /* --------------------------------------------------------------------------
  * Signed hpcsf_value helper for SIQS polynomial coefficient b
@@ -92,14 +96,59 @@ typedef struct {
     uint64_t *lps;
 } FullRel;
 
+/* Immutable chunked arenas for 2LP partial-edge storage (pointers stay valid across growth) */
 typedef struct {
-    hpcsf_value x_mod_n;
-    bool neg;
-    uint32_t n_pairs;
-    ExpPair *pairs;
-    uint64_t lp;
-    uint64_t next;     /* hash bucket chain (UINT64_MAX = end) */
-} PartialRel;
+    ExpPair **pair_chunks;
+    uint32_t  n_pair_chunks;
+    uint32_t  cap_pair_chunks;
+    uint32_t  pair_pos;
+
+    uint64_t **limb_chunks;
+    uint32_t  n_limb_chunks;
+    uint32_t  cap_limb_chunks;
+    uint32_t  limb_pos;
+} PartialArena;
+
+typedef struct {
+    ExpPair  *pairs;
+    uint64_t *x_limbs;
+    uint32_t  n_pairs;
+    uint8_t   x_n;
+    uint8_t   neg;
+} PartialEdge;
+
+/* Spanning-forest cycle graph for unified 1LP + 2LP recombination.
+ * Virtual vertex 0 represents cofactor 1; it is always kept as the root of its component. */
+typedef struct {
+    PartialArena arena;
+
+    PartialEdge *edges;
+    uint32_t n_edges;
+    uint32_t cap_edges;
+
+    uint64_t *vert_prime;   /* vert_prime[0] = 1; vert_prime[v] = large prime > 1 */
+    uint32_t *parent;       /* spanning-tree parent (UINT32_MAX = root) */
+    uint32_t *parent_edge;  /* edge index connecting v to parent[v] */
+    uint32_t *uf_parent;    /* union-find parent with path compression */
+    uint32_t *comp_size;    /* valid at UF roots */
+    uint32_t n_verts;
+    uint32_t cap_verts;
+
+    /* Open-addressing hash map: lp (> 1) -> vertex id (>= 1); 0 marks empty slot */
+    uint32_t *ht;
+    uint32_t  ht_cap;       /* power of 2 */
+
+    /* Reusable scratch buffers for path tracing and cycle edge extraction */
+    uint32_t *path_u_v;
+    uint32_t *path_u_e;
+    uint32_t *path_v_v;
+    uint32_t *path_v_e;
+    uint32_t  path_cap;
+
+    /* Cycle statistics */
+    uint32_t dropped_long_cycles;
+    uint32_t dup_2cycles;
+} SiqsLpGraph;
 
 /* Factor base + parameters shared read-only across workers */
 typedef struct {
@@ -114,7 +163,8 @@ typedef struct {
     uint32_t s;             /* number of primes in polynomial 'a' */
     uint32_t a_min_idx;     /* FB index range for choosing q_j */
     uint32_t a_max_idx;
-    uint64_t lp_bound;
+    uint64_t lp_bound;      /* max single large prime */
+    uint64_t max_cofactor;  /* max composite 2LP cofactor (<= lp_bound^2) */
     uint8_t  thresh;
     double   log_scale;
     uint32_t target_rels;
@@ -129,18 +179,23 @@ typedef struct {
     uint32_t num_full;
     uint32_t cap_full;
 
-    PartialRel *partials;
-    uint32_t num_part;
-    uint32_t cap_part;
-    uint64_t *lp_buckets;
-    uint32_t lp_bucket_mask;
+    SiqsLpGraph lp_graph;
+    uint32_t *acc_exp;      /* O(nnz) exponent merge scratch (guarded by lock) */
+    uint32_t *acc_stamp;
+    uint32_t *acc_used;
+    uint32_t  acc_gen;
+    ExpPair  *acc_out;
+    uint32_t  acc_out_cap;
 
     volatile LONG stop;
     volatile LONG poly_a_count;
     volatile LONG next_seed;
     volatile LONG pure_full_count;
-    volatile LONG paired_full_count;
+    volatile LONG sq_full_count;
+    volatile LONG lp_cycle_count;
     volatile LONG cand_hits;
+    volatile LONG part_1lp_count;
+    volatile LONG part_2lp_count;
     double deadline_sec;
     volatile LONG64 t_setup_us;
     volatile LONG64 t_switch_us;
@@ -226,59 +281,76 @@ static void _hpcsf_tune_siqs_params(int bits, uint32_t *fb_bound, uint32_t *siev
 }
 
 /* --------------------------------------------------------------------------
- * Merging sparse exponent vectors (sorted by fb_idx)
+ * Double Large Prime (2LP) cofactor splitter, chunked arena, and cycle graph
  * -------------------------------------------------------------------------- */
-static uint32_t _hpcsf_merge_exps(ExpPair *dst,
-                                  const ExpPair *a, uint32_t na,
-                                  const ExpPair *b, uint32_t nb) {
-    uint32_t i = 0, j = 0, k = 0;
-    while (i < na && j < nb) {
-        if (a[i].fb_idx < b[j].fb_idx) {
-            dst[k++] = a[i++];
-        } else if (b[j].fb_idx < a[i].fb_idx) {
-            dst[k++] = b[j++];
-        } else {
-            uint16_t e = (uint16_t)(a[i].exp + b[j].exp);
-            dst[k].fb_idx = a[i].fb_idx;
-            dst[k].exp = e;
-            k++; i++; j++;
-        }
-    }
-    while (i < na) dst[k++] = a[i++];
-    while (j < nb) dst[k++] = b[j++];
-    return k;
+typedef enum {
+    LP_DROP   = 0,
+    LP_SMOOTH = 1,
+    LP_ONE    = 2,
+    LP_SQUARE = 3,
+    LP_TWO    = 4
+} LpClass;
+
+static uint64_t _hpcsf_isqrt_u64(uint64_t x) {
+    uint64_t r = (uint64_t)sqrt((double)x);
+    while (r > 0 && r > x / r) r--;
+    while (r < 0xFFFFFFFFULL && (r + 1ULL) <= x / (r + 1ULL)) r++;
+    return r;
 }
 
-static void _hpcsf_add_full_rel_locked(SiqsCollector *col, const hpcsf_value *x_mod_n, bool neg,
-                                       const ExpPair *pairs, uint32_t npairs, uint64_t paired_lp) {
-    if (col->num_full >= col->ctx->target_rels) {
-        InterlockedExchange(&col->stop, 1);
-        return;
+static LpClass _hpcsf_split_cofactor(uint64_t rem, uint32_t max_fb_p,
+                                     uint64_t lp_bound, uint64_t max_cofactor,
+                                     uint64_t *lp1, uint64_t *lp2) {
+    if (rem == 1ULL) {
+        *lp1 = 1ULL;
+        *lp2 = 1ULL;
+        return LP_SMOOTH;
     }
-    if (col->num_full >= col->cap_full) {
-        uint32_t new_cap = col->cap_full ? col->cap_full * 2 : 1024;
-        FullRel *nr = (FullRel *)realloc(col->full_rels, (size_t)new_cap * sizeof(FullRel));
-        if (!nr) return;
-        col->full_rels = nr;
-        col->cap_full = new_cap;
-    }
-    FullRel *r = &col->full_rels[col->num_full++];
-    hpcsf_copy(&r->x_mod_n, x_mod_n);
-    r->neg = neg;
-    r->n_pairs = npairs;
-    r->pairs = (ExpPair *)malloc((size_t)npairs * sizeof(ExpPair));
-    if (r->pairs && npairs > 0) memcpy(r->pairs, pairs, (size_t)npairs * sizeof(ExpPair));
-    if (paired_lp > 1) {
-        r->n_lps = 1;
-        r->lps = (uint64_t *)malloc(sizeof(uint64_t));
-        if (r->lps) r->lps[0] = paired_lp;
+    if (rem > max_cofactor) return LP_DROP;
+
+    uint64_t b2 = (uint64_t)max_fb_p * (uint64_t)max_fb_p;
+    if (rem <= lp_bound) {
+        if (rem < b2 || hpcsf_u64_is_prime(rem)) {
+            *lp1 = rem;
+            *lp2 = 1ULL;
+            return LP_ONE;
+        }
     } else {
-        r->n_lps = 0;
-        r->lps = NULL;
+        if (rem < b2 || hpcsf_u64_is_prime(rem)) {
+            return LP_DROP;
+        }
     }
-    if (col->num_full >= col->ctx->target_rels) {
-        InterlockedExchange(&col->stop, 1);
+
+    uint64_t s = _hpcsf_isqrt_u64(rem);
+    if (s * s == rem) {
+        if (s <= lp_bound && (s < b2 || hpcsf_u64_is_prime(s))) {
+            *lp1 = s;
+            *lp2 = s;
+            return LP_SQUARE;
+        }
+        return LP_DROP;
     }
+
+    uint64_t f = hpcsf_rho_brent_u64(rem, 16384ULL);
+    if (f <= 1ULL || f >= rem || (rem % f) != 0ULL) return LP_DROP;
+    uint64_t p = f;
+    uint64_t q = rem / f;
+    if (p > q) { uint64_t t = p; p = q; q = t; }
+    if (q > lp_bound) return LP_DROP;
+    if (p == q) {
+        if (p < b2 || hpcsf_u64_is_prime(p)) {
+            *lp1 = p;
+            *lp2 = p;
+            return LP_SQUARE;
+        }
+        return LP_DROP;
+    }
+    if ((p < b2 || hpcsf_u64_is_prime(p)) && (q < b2 || hpcsf_u64_is_prime(q))) {
+        *lp1 = p;
+        *lp2 = q;
+        return LP_TWO;
+    }
+    return LP_DROP;
 }
 
 static uint64_t _hpcsf_hash_u64(uint64_t x) {
@@ -290,58 +362,496 @@ static uint64_t _hpcsf_hash_u64(uint64_t x) {
     return x;
 }
 
+static void _hpcsf_arena_free(PartialArena *a) {
+    for (uint32_t i = 0; i < a->n_pair_chunks; i++) free(a->pair_chunks[i]);
+    free(a->pair_chunks);
+    for (uint32_t i = 0; i < a->n_limb_chunks; i++) free(a->limb_chunks[i]);
+    free(a->limb_chunks);
+    memset(a, 0, sizeof(*a));
+}
+
+static ExpPair *_hpcsf_arena_alloc_pairs(PartialArena *a, uint32_t count) {
+    if (count == 0 || count > SIQS_PAIR_CHUNK) return NULL;
+    if (a->n_pair_chunks == 0 || a->pair_pos + count > SIQS_PAIR_CHUNK) {
+        if (a->n_pair_chunks >= a->cap_pair_chunks) {
+            uint32_t nc = a->cap_pair_chunks ? a->cap_pair_chunks * 2u : 16u;
+            ExpPair **np = (ExpPair **)realloc(a->pair_chunks, (size_t)nc * sizeof(ExpPair *));
+            if (!np) return NULL;
+            a->pair_chunks = np;
+            a->cap_pair_chunks = nc;
+        }
+        ExpPair *chunk = (ExpPair *)malloc((size_t)SIQS_PAIR_CHUNK * sizeof(ExpPair));
+        if (!chunk) return NULL;
+        a->pair_chunks[a->n_pair_chunks++] = chunk;
+        a->pair_pos = 0;
+    }
+    ExpPair *out = a->pair_chunks[a->n_pair_chunks - 1u] + a->pair_pos;
+    a->pair_pos += count;
+    return out;
+}
+
+static uint64_t *_hpcsf_arena_alloc_limbs(PartialArena *a, uint32_t count) {
+    if (count == 0 || count > SIQS_LIMB_CHUNK) return NULL;
+    if (a->n_limb_chunks == 0 || a->limb_pos + count > SIQS_LIMB_CHUNK) {
+        if (a->n_limb_chunks >= a->cap_limb_chunks) {
+            uint32_t nc = a->cap_limb_chunks ? a->cap_limb_chunks * 2u : 16u;
+            uint64_t **np = (uint64_t **)realloc(a->limb_chunks, (size_t)nc * sizeof(uint64_t *));
+            if (!np) return NULL;
+            a->limb_chunks = np;
+            a->cap_limb_chunks = nc;
+        }
+        uint64_t *chunk = (uint64_t *)malloc((size_t)SIQS_LIMB_CHUNK * sizeof(uint64_t));
+        if (!chunk) return NULL;
+        a->limb_chunks[a->n_limb_chunks++] = chunk;
+        a->limb_pos = 0;
+    }
+    uint64_t *out = a->limb_chunks[a->n_limb_chunks - 1u] + a->limb_pos;
+    a->limb_pos += count;
+    return out;
+}
+
+static void _hpcsf_lpg_free(SiqsLpGraph *g) {
+    _hpcsf_arena_free(&g->arena);
+    free(g->edges);
+    free(g->vert_prime);
+    free(g->parent);
+    free(g->parent_edge);
+    free(g->uf_parent);
+    free(g->comp_size);
+    free(g->ht);
+    free(g->path_u_v);
+    free(g->path_u_e);
+    free(g->path_v_v);
+    free(g->path_v_e);
+    memset(g, 0, sizeof(*g));
+}
+
+static bool _hpcsf_lpg_init(SiqsLpGraph *g, uint32_t init_ht_cap, uint32_t init_verts, uint32_t init_edges) {
+    memset(g, 0, sizeof(*g));
+    if (init_ht_cap < 16u) init_ht_cap = 16u;
+    uint32_t p2 = 16u;
+    while (p2 < init_ht_cap && p2 < (1u << 26)) p2 <<= 1;
+    init_ht_cap = p2;
+    if (init_verts < 16u) init_verts = 16u;
+    if (init_edges < 16u) init_edges = 16u;
+
+    g->edges       = (PartialEdge *)malloc((size_t)init_edges * sizeof(PartialEdge));
+    g->vert_prime  = (uint64_t *)malloc((size_t)init_verts * sizeof(uint64_t));
+    g->parent      = (uint32_t *)malloc((size_t)init_verts * sizeof(uint32_t));
+    g->parent_edge = (uint32_t *)malloc((size_t)init_verts * sizeof(uint32_t));
+    g->uf_parent   = (uint32_t *)malloc((size_t)init_verts * sizeof(uint32_t));
+    g->comp_size   = (uint32_t *)malloc((size_t)init_verts * sizeof(uint32_t));
+    g->ht          = (uint32_t *)calloc((size_t)init_ht_cap, sizeof(uint32_t));
+    g->path_cap    = 128u;
+    g->path_u_v    = (uint32_t *)malloc((size_t)g->path_cap * sizeof(uint32_t));
+    g->path_u_e    = (uint32_t *)malloc((size_t)g->path_cap * sizeof(uint32_t));
+    g->path_v_v    = (uint32_t *)malloc((size_t)g->path_cap * sizeof(uint32_t));
+    g->path_v_e    = (uint32_t *)malloc((size_t)g->path_cap * sizeof(uint32_t));
+
+    if (!g->edges || !g->vert_prime || !g->parent || !g->parent_edge ||
+        !g->uf_parent || !g->comp_size || !g->ht ||
+        !g->path_u_v || !g->path_u_e || !g->path_v_v || !g->path_v_e) {
+        _hpcsf_lpg_free(g);
+        return false;
+    }
+
+    g->cap_edges = init_edges;
+    g->cap_verts = init_verts;
+    g->ht_cap    = init_ht_cap;
+
+    g->vert_prime[0]  = 1ULL;
+    g->parent[0]      = UINT32_MAX;
+    g->parent_edge[0] = UINT32_MAX;
+    g->uf_parent[0]   = 0u;
+    g->comp_size[0]   = 1u;
+    g->n_verts        = 1u;
+    return true;
+}
+
+static bool _hpcsf_lpg_rehash(SiqsLpGraph *g, uint32_t new_cap) {
+    uint32_t *nht = (uint32_t *)calloc((size_t)new_cap, sizeof(uint32_t));
+    if (!nht) return false;
+    uint32_t mask = new_cap - 1u;
+    for (uint32_t v = 1u; v < g->n_verts; v++) {
+        uint32_t slot = (uint32_t)(_hpcsf_hash_u64(g->vert_prime[v]) & mask);
+        while (nht[slot] != 0u) slot = (slot + 1u) & mask;
+        nht[slot] = v;
+    }
+    free(g->ht);
+    g->ht = nht;
+    g->ht_cap = new_cap;
+    return true;
+}
+
+static uint32_t _hpcsf_lpg_get_vertex(SiqsLpGraph *g, uint64_t lp) {
+    if (lp <= 1ULL) return 0u;
+
+    uint32_t mask = g->ht_cap - 1u;
+    uint32_t slot = (uint32_t)(_hpcsf_hash_u64(lp) & mask);
+    while (g->ht[slot] != 0u) {
+        uint32_t vid = g->ht[slot];
+        if (g->vert_prime[vid] == lp) return vid;
+        slot = (slot + 1u) & mask;
+    }
+
+    if ((uint64_t)(g->n_verts + 1u) * 2ULL >= (uint64_t)g->ht_cap) {
+        if (g->ht_cap >= (1u << 26)) return UINT32_MAX;
+        if (!_hpcsf_lpg_rehash(g, g->ht_cap * 2u)) return UINT32_MAX;
+        mask = g->ht_cap - 1u;
+        slot = (uint32_t)(_hpcsf_hash_u64(lp) & mask);
+        while (g->ht[slot] != 0u) slot = (slot + 1u) & mask;
+    }
+
+    if (g->n_verts >= g->cap_verts) {
+        uint32_t nc = g->cap_verts * 2u;
+        uint64_t *vp = (uint64_t *)realloc(g->vert_prime,  (size_t)nc * sizeof(uint64_t));
+        if (!vp) return UINT32_MAX;
+        g->vert_prime = vp;
+        uint32_t *pa = (uint32_t *)realloc(g->parent,      (size_t)nc * sizeof(uint32_t));
+        if (!pa) return UINT32_MAX;
+        g->parent = pa;
+        uint32_t *pe = (uint32_t *)realloc(g->parent_edge, (size_t)nc * sizeof(uint32_t));
+        if (!pe) return UINT32_MAX;
+        g->parent_edge = pe;
+        uint32_t *up = (uint32_t *)realloc(g->uf_parent,   (size_t)nc * sizeof(uint32_t));
+        if (!up) return UINT32_MAX;
+        g->uf_parent = up;
+        uint32_t *cs = (uint32_t *)realloc(g->comp_size,   (size_t)nc * sizeof(uint32_t));
+        if (!cs) return UINT32_MAX;
+        g->comp_size = cs;
+        g->cap_verts = nc;
+    }
+
+    uint32_t v = g->n_verts++;
+    g->vert_prime[v]  = lp;
+    g->parent[v]      = UINT32_MAX;
+    g->parent_edge[v] = UINT32_MAX;
+    g->uf_parent[v]   = v;
+    g->comp_size[v]   = 1u;
+    g->ht[slot]       = v;
+    return v;
+}
+
+static uint32_t _hpcsf_lpg_find(SiqsLpGraph *g, uint32_t v) {
+    uint32_t r = v;
+    while (g->uf_parent[r] != r) r = g->uf_parent[r];
+    while (g->uf_parent[v] != r) {
+        uint32_t nxt = g->uf_parent[v];
+        g->uf_parent[v] = r;
+        v = nxt;
+    }
+    return r;
+}
+
+static void _hpcsf_lpg_reroot(SiqsLpGraph *g, uint32_t x) {
+    uint32_t cur = x;
+    uint32_t prev = UINT32_MAX;
+    uint32_t prev_edge = UINT32_MAX;
+    while (cur != UINT32_MAX) {
+        uint32_t nxt = g->parent[cur];
+        uint32_t nxt_edge = g->parent_edge[cur];
+        g->parent[cur] = prev;
+        g->parent_edge[cur] = prev_edge;
+        prev = cur;
+        prev_edge = nxt_edge;
+        cur = nxt;
+    }
+}
+
+static bool _hpcsf_lpg_ensure_path_cap(SiqsLpGraph *g, uint32_t needed) {
+    if (needed <= g->path_cap) return true;
+    uint32_t nc = g->path_cap;
+    while (nc < needed) nc *= 2u;
+    uint32_t *uv = (uint32_t *)realloc(g->path_u_v, (size_t)nc * sizeof(uint32_t));
+    if (!uv) return false;
+    g->path_u_v = uv;
+    uint32_t *ue = (uint32_t *)realloc(g->path_u_e, (size_t)nc * sizeof(uint32_t));
+    if (!ue) return false;
+    g->path_u_e = ue;
+    uint32_t *vv = (uint32_t *)realloc(g->path_v_v, (size_t)nc * sizeof(uint32_t));
+    if (!vv) return false;
+    g->path_v_v = vv;
+    uint32_t *ve = (uint32_t *)realloc(g->path_v_e, (size_t)nc * sizeof(uint32_t));
+    if (!ve) return false;
+    g->path_v_e = ve;
+    g->path_cap = nc;
+    return true;
+}
+
+static bool _hpcsf_val_eq_limbs(const hpcsf_value *a, const uint64_t *limbs, uint8_t nlimbs) {
+    if (a->n != (int)nlimbs) return false;
+    for (int i = 0; i < (int)nlimbs; i++) {
+        if (a->d[i] != limbs[i]) return false;
+    }
+    return true;
+}
+
+static bool _hpcsf_lpg_insert_or_cycle(SiqsLpGraph *g,
+                                       const hpcsf_value *x_mod_n, bool neg,
+                                       const ExpPair *pairs, uint32_t npairs,
+                                       uint64_t lp1, uint64_t lp2,
+                                       uint32_t *out_edges, uint32_t *out_ne,
+                                       uint64_t *out_lps, uint32_t *out_nl,
+                                       uint32_t max_cycle_edges,
+                                       bool *inserted_tree) {
+    *inserted_tree = false;
+    *out_ne = 0;
+    *out_nl = 0;
+
+    uint32_t u = _hpcsf_lpg_get_vertex(g, lp1);
+    uint32_t v = _hpcsf_lpg_get_vertex(g, lp2);
+    if (u == UINT32_MAX || v == UINT32_MAX || u == v) return false;
+
+    uint32_t ru = _hpcsf_lpg_find(g, u);
+    uint32_t rv = _hpcsf_lpg_find(g, v);
+
+    if (ru != rv) {
+        if (g->n_edges >= g->cap_edges) {
+            uint32_t nc = g->cap_edges * 2u;
+            PartialEdge *ne = (PartialEdge *)realloc(g->edges, (size_t)nc * sizeof(PartialEdge));
+            if (!ne) return false;
+            g->edges = ne;
+            g->cap_edges = nc;
+        }
+        ExpPair *ap = _hpcsf_arena_alloc_pairs(&g->arena, npairs);
+        if (npairs > 0 && !ap) return false;
+        if (npairs > 0) memcpy(ap, pairs, (size_t)npairs * sizeof(ExpPair));
+
+        uint8_t xn = (uint8_t)x_mod_n->n;
+        uint64_t *ax = _hpcsf_arena_alloc_limbs(&g->arena, xn);
+        if (xn > 0 && !ax) return false;
+        for (uint8_t li = 0; li < xn; li++) ax[li] = x_mod_n->d[li];
+
+        uint32_t eid = g->n_edges++;
+        PartialEdge *e = &g->edges[eid];
+        e->pairs   = ap;
+        e->x_limbs = ax;
+        e->n_pairs = npairs;
+        e->x_n     = xn;
+        e->neg     = neg ? 1u : 0u;
+
+        if (rv == 0u || (ru != 0u && g->comp_size[ru] < g->comp_size[rv])) {
+            uint32_t tu = u; u = v; v = tu;
+            uint32_t tr = ru; ru = rv; rv = tr;
+        }
+        _hpcsf_lpg_reroot(g, v);
+        g->parent[v]      = u;
+        g->parent_edge[v] = eid;
+        g->uf_parent[rv]  = ru;
+        g->comp_size[ru] += g->comp_size[rv];
+        *inserted_tree = true;
+        return false;
+    }
+
+    uint32_t len_u = 0;
+    uint32_t cur = u;
+    for (;;) {
+        if (!_hpcsf_lpg_ensure_path_cap(g, len_u + 1u)) return false;
+        g->path_u_v[len_u] = cur;
+        uint32_t pe = g->parent_edge[cur];
+        g->path_u_e[len_u] = pe;
+        len_u++;
+        if (pe == UINT32_MAX) break;
+        cur = g->parent[cur];
+    }
+
+    uint32_t len_v = 0;
+    cur = v;
+    for (;;) {
+        if (!_hpcsf_lpg_ensure_path_cap(g, len_v + 1u)) return false;
+        g->path_v_v[len_v] = cur;
+        uint32_t pe = g->parent_edge[cur];
+        g->path_v_e[len_v] = pe;
+        len_v++;
+        if (pe == UINT32_MAX) break;
+        cur = g->parent[cur];
+    }
+
+    uint32_t eu_n = len_u - 1u;
+    uint32_t ev_n = len_v - 1u;
+    while (eu_n > 0 && ev_n > 0 && g->path_u_e[eu_n - 1u] == g->path_v_e[ev_n - 1u]) {
+        eu_n--;
+        ev_n--;
+    }
+
+    uint32_t tree_edges = eu_n + ev_n;
+    if (tree_edges == 0 || tree_edges + 1u > max_cycle_edges) {
+        g->dropped_long_cycles++;
+        return false;
+    }
+
+    if (tree_edges == 1u) {
+        uint32_t peid = (eu_n == 1u) ? g->path_u_e[0] : g->path_v_e[0];
+        if (_hpcsf_val_eq_limbs(x_mod_n, g->edges[peid].x_limbs, g->edges[peid].x_n)) {
+            g->dup_2cycles++;
+            return false;
+        }
+    }
+
+    uint32_t ne = 0;
+    for (uint32_t i = 0; i < eu_n; i++) out_edges[ne++] = g->path_u_e[i];
+    for (uint32_t i = ev_n; i > 0; i--) out_edges[ne++] = g->path_v_e[i - 1u];
+    *out_ne = ne;
+
+    uint32_t nl = 0;
+    for (uint32_t i = 0; i < eu_n; i++) {
+        uint32_t w = g->path_u_v[i];
+        if (w != 0u) out_lps[nl++] = g->vert_prime[w];
+    }
+    uint32_t lca = g->path_u_v[eu_n];
+    if (lca != 0u) out_lps[nl++] = g->vert_prime[lca];
+    for (uint32_t i = ev_n; i > 0; i--) {
+        uint32_t w = g->path_v_v[i - 1u];
+        if (w != 0u) out_lps[nl++] = g->vert_prime[w];
+    }
+    *out_nl = nl;
+    return true;
+}
+
+static void _hpcsf_add_full_rel_locked(SiqsCollector *col, const hpcsf_value *x_mod_n, bool neg,
+                                       const ExpPair *pairs, uint32_t npairs,
+                                       const uint64_t *lps, uint32_t nlps) {
+    if (col->num_full >= col->ctx->target_rels) {
+        InterlockedExchange(&col->stop, 1);
+        return;
+    }
+    if (col->num_full >= col->cap_full) {
+        uint32_t new_cap = col->cap_full ? col->cap_full * 2u : 1024u;
+        FullRel *nr = (FullRel *)realloc(col->full_rels, (size_t)new_cap * sizeof(FullRel));
+        if (!nr) return;
+        col->full_rels = nr;
+        col->cap_full = new_cap;
+    }
+    ExpPair *pcopy = NULL;
+    if (npairs > 0) {
+        pcopy = (ExpPair *)malloc((size_t)npairs * sizeof(ExpPair));
+        if (!pcopy) return;
+        memcpy(pcopy, pairs, (size_t)npairs * sizeof(ExpPair));
+    }
+    uint64_t *lcopy = NULL;
+    if (nlps > 0) {
+        lcopy = (uint64_t *)malloc((size_t)nlps * sizeof(uint64_t));
+        if (!lcopy) { free(pcopy); return; }
+        memcpy(lcopy, lps, (size_t)nlps * sizeof(uint64_t));
+    }
+    FullRel *r = &col->full_rels[col->num_full++];
+    hpcsf_copy(&r->x_mod_n, x_mod_n);
+    r->neg     = neg;
+    r->n_pairs = npairs;
+    r->pairs   = pcopy;
+    r->n_lps   = nlps;
+    r->lps     = lcopy;
+    if (col->num_full >= col->ctx->target_rels) {
+        InterlockedExchange(&col->stop, 1);
+    }
+}
+
+static uint32_t _hpcsf_acc_cycle_exps(SiqsCollector *col,
+                                      const ExpPair *new_pairs, uint32_t new_npairs,
+                                      const uint32_t *edge_ids, uint32_t n_edges,
+                                      bool *overflow_out) {
+    *overflow_out = false;
+    col->acc_gen++;
+    if (col->acc_gen == 0u) {
+        memset(col->acc_stamp, 0, (size_t)col->ctx->fb_size * sizeof(uint32_t));
+        col->acc_gen = 1u;
+    }
+    const uint32_t gen = col->acc_gen;
+    uint32_t nused = 0;
+
+    for (uint32_t j = 0; j < new_npairs; j++) {
+        uint32_t idx = new_pairs[j].fb_idx;
+        if (col->acc_stamp[idx] != gen) {
+            col->acc_stamp[idx] = gen;
+            col->acc_exp[idx] = new_pairs[j].exp;
+            col->acc_used[nused++] = idx;
+        } else {
+            col->acc_exp[idx] += new_pairs[j].exp;
+        }
+    }
+    for (uint32_t ei = 0; ei < n_edges; ei++) {
+        const PartialEdge *e = &col->lp_graph.edges[edge_ids[ei]];
+        for (uint32_t j = 0; j < e->n_pairs; j++) {
+            uint32_t idx = e->pairs[j].fb_idx;
+            if (col->acc_stamp[idx] != gen) {
+                col->acc_stamp[idx] = gen;
+                col->acc_exp[idx] = e->pairs[j].exp;
+                col->acc_used[nused++] = idx;
+            } else {
+                col->acc_exp[idx] += e->pairs[j].exp;
+            }
+        }
+    }
+    if (nused > col->acc_out_cap) {
+        uint32_t nc = col->acc_out_cap ? col->acc_out_cap : 256u;
+        while (nc < nused) nc *= 2u;
+        ExpPair *no = (ExpPair *)realloc(col->acc_out, (size_t)nc * sizeof(ExpPair));
+        if (!no) { *overflow_out = true; return 0; }
+        col->acc_out = no;
+        col->acc_out_cap = nc;
+    }
+    for (uint32_t i = 0; i < nused; i++) {
+        uint32_t idx = col->acc_used[i];
+        if (col->acc_exp[idx] > 65535u) { *overflow_out = true; return 0; }
+        col->acc_out[i].fb_idx = idx;
+        col->acc_out[i].exp    = (uint16_t)col->acc_exp[idx];
+    }
+    return nused;
+}
+
 static void _hpcsf_submit_relation(SiqsCollector *col, const hpcsf_value *x_mod_n, bool neg,
-                                   const ExpPair *pairs, uint32_t npairs, uint64_t lp) {
+                                   const ExpPair *pairs, uint32_t npairs,
+                                   LpClass lpc, uint64_t lp1, uint64_t lp2) {
     if (InterlockedCompareExchange(&col->stop, 0, 0)) return;
     EnterCriticalSection(&col->lock);
     if (!col->stop) {
-        if (lp == 1) {
+        if (lpc == LP_SMOOTH) {
             uint32_t before = col->num_full;
-            _hpcsf_add_full_rel_locked(col, x_mod_n, neg, pairs, npairs, 1);
+            _hpcsf_add_full_rel_locked(col, x_mod_n, neg, pairs, npairs, NULL, 0u);
             if (col->num_full > before) InterlockedIncrement(&col->pure_full_count);
+        } else if (lpc == LP_SQUARE) {
+            uint32_t before = col->num_full;
+            _hpcsf_add_full_rel_locked(col, x_mod_n, neg, pairs, npairs, &lp1, 1u);
+            if (col->num_full > before) InterlockedIncrement(&col->sq_full_count);
         } else {
-            uint32_t bkt = (uint32_t)(_hpcsf_hash_u64(lp) & col->lp_bucket_mask);
-            uint64_t idx = col->lp_buckets[bkt];
-            bool paired = false;
-            while (idx != UINT64_MAX) {
-                PartialRel *pr = &col->partials[idx];
-                if (pr->lp == lp) {
+            uint32_t cycle_edges[SIQS_MAX_LP_CYCLE];
+            uint64_t cycle_lps[SIQS_MAX_LP_CYCLE];
+            uint32_t n_ce = 0, n_cl = 0;
+            bool inserted_tree = false;
+            bool got_cycle = _hpcsf_lpg_insert_or_cycle(&col->lp_graph,
+                                                        x_mod_n, neg, pairs, npairs,
+                                                        lp1, lp2,
+                                                        cycle_edges, &n_ce,
+                                                        cycle_lps, &n_cl,
+                                                        SIQS_MAX_LP_CYCLE,
+                                                        &inserted_tree);
+            if (got_cycle) {
+                bool overflow = false;
+                uint32_t merged_n = _hpcsf_acc_cycle_exps(col, pairs, npairs,
+                                                          cycle_edges, n_ce, &overflow);
+                if (!overflow) {
                     hpcsf_value combined_x;
-                    hpcsf_mulmod(&combined_x, &pr->x_mod_n, x_mod_n, &col->ctx->n);
-                    if (hpcsf_cmp(&pr->x_mod_n, x_mod_n) != 0) {
-                        uint32_t max_p = pr->n_pairs + npairs;
-                        ExpPair *merged = (ExpPair *)malloc((size_t)(max_p + 1) * sizeof(ExpPair));
-                        if (merged) {
-                            uint32_t mn = _hpcsf_merge_exps(merged, pr->pairs, pr->n_pairs, pairs, npairs);
-                            uint32_t before = col->num_full;
-                            _hpcsf_add_full_rel_locked(col, &combined_x, (bool)(pr->neg ^ neg), merged, mn, lp);
-                            if (col->num_full > before) InterlockedIncrement(&col->paired_full_count);
-                            free(merged);
-                        }
+                    hpcsf_copy(&combined_x, x_mod_n);
+                    bool comb_neg = neg;
+                    const hpcsf_value *mod_n = &col->ctx->n;
+                    for (uint32_t ei = 0; ei < n_ce; ei++) {
+                        const PartialEdge *e = &col->lp_graph.edges[cycle_edges[ei]];
+                        hpcsf_value ex;
+                        hpcsf_zero(&ex);
+                        ex.n = (int)e->x_n;
+                        for (uint8_t li = 0; li < e->x_n; li++) ex.d[li] = e->x_limbs[li];
+                        hpcsf_mulmod(&combined_x, &combined_x, &ex, mod_n);
+                        comb_neg = (bool)(comb_neg ^ (e->neg != 0u));
                     }
-                    paired = true;
-                    break;
+                    uint32_t before = col->num_full;
+                    _hpcsf_add_full_rel_locked(col, &combined_x, comb_neg,
+                                               col->acc_out, merged_n,
+                                               cycle_lps, n_cl);
+                    if (col->num_full > before) InterlockedIncrement(&col->lp_cycle_count);
                 }
-                idx = pr->next;
-            }
-            if (!paired) {
-                if (col->num_part >= col->cap_part) {
-                    uint32_t new_cap = col->cap_part ? col->cap_part * 2 : 4096;
-                    PartialRel *np = (PartialRel *)realloc(col->partials, (size_t)new_cap * sizeof(PartialRel));
-                    if (np) { col->partials = np; col->cap_part = new_cap; }
-                }
-                if (col->num_part < col->cap_part) {
-                    uint32_t pidx = col->num_part++;
-                    PartialRel *pr = &col->partials[pidx];
-                    hpcsf_copy(&pr->x_mod_n, x_mod_n);
-                    pr->neg = neg;
-                    pr->n_pairs = npairs;
-                    pr->pairs = (ExpPair *)malloc((size_t)npairs * sizeof(ExpPair));
-                    if (pr->pairs && npairs > 0) memcpy(pr->pairs, pairs, (size_t)npairs * sizeof(ExpPair));
-                    pr->lp = lp;
-                    pr->next = col->lp_buckets[bkt];
-                    col->lp_buckets[bkt] = pidx;
-                }
+            } else if (inserted_tree) {
+                if (lpc == LP_ONE) InterlockedIncrement(&col->part_1lp_count);
+                else InterlockedIncrement(&col->part_2lp_count);
             }
         }
     }
@@ -463,14 +973,14 @@ static void _hpcsf_check_candidate(SiqsCollector *col,
         }
     }
 
-    uint64_t lp = 1;
-    if (rem_is_u64) {
-        if (rem64 != 1) {
-            if (rem64 > ctx->lp_bound) return;
-            lp = rem64;
-        }
-    } else {
-        return; /* > 64-bit cofactor exceeds lp_bound */
+    uint64_t lp1 = 1ULL, lp2 = 1ULL;
+    LpClass lpc = LP_SMOOTH;
+    if (!rem_is_u64) {
+        return; /* > 64-bit cofactor exceeds max_cofactor */
+    }
+    if (rem64 != 1ULL) {
+        lpc = _hpcsf_split_cofactor(rem64, ctx->max_fb_p, ctx->lp_bound, ctx->max_cofactor, &lp1, &lp2);
+        if (lpc == LP_DROP) return;
     }
 
     /* Sort pairs by fb_idx (insertion sort — np is tiny, ~10-50) */
@@ -495,7 +1005,7 @@ static void _hpcsf_check_candidate(SiqsCollector *col,
 
     hpcsf_value x_mod_n;
     _hpcsf_eval_ax_plus_b_mod(&x_mod_n, a, b, x, &ctx->n);
-    _hpcsf_submit_relation(col, &x_mod_n, q_neg, pairs, out_n, lp);
+    _hpcsf_submit_relation(col, &x_mod_n, q_neg, pairs, out_n, lpc, lp1, lp2);
     InterlockedAdd64(&col->t_check_us, (LONG64)((hpcsf_now_sec() - _tc0) * 1e6));
 }
 
@@ -1253,6 +1763,163 @@ bool hpcsf_siqs_selftest_linalg(void) {
     return ok;
 }
 
+/* Exposed internal self-test hook for Double Large Prime (2LP) validation */
+bool hpcsf_siqs_selftest_2lp(void) {
+    {
+        const uint32_t max_fb_p = 100000u;
+        const uint64_t lpb = 20000000ULL;
+        const uint64_t max_cof = lpb * lpb;
+        uint64_t lp1 = 0, lp2 = 0;
+
+        if (_hpcsf_split_cofactor(1ULL, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_SMOOTH || lp1 != 1ULL || lp2 != 1ULL)
+            return false;
+        const uint64_t p1 = 1000003ULL;
+        if (_hpcsf_split_cofactor(p1, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_ONE || lp1 != p1 || lp2 != 1ULL)
+            return false;
+        const uint64_t p2 = 1000033ULL;
+        if (_hpcsf_split_cofactor(p2 * p2, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_SQUARE || lp1 != p2 || lp2 != p2)
+            return false;
+        const uint64_t q2 = 19000013ULL;
+        if (_hpcsf_split_cofactor(p1 * q2, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_TWO || lp1 != p1 || lp2 != q2)
+            return false;
+        const uint64_t big_p = 20000003ULL;
+        if (_hpcsf_split_cofactor(big_p, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_DROP)
+            return false;
+        if (_hpcsf_split_cofactor(p1 * big_p, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_DROP)
+            return false;
+        const uint64_t p3 = 100019ULL;
+        if (_hpcsf_split_cofactor(p3 * p3 * 100043ULL, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_DROP)
+            return false;
+        const uint64_t comp_s = 101ULL * 103ULL;
+        if (_hpcsf_split_cofactor(comp_s * comp_s, 100u, 20000ULL, 20000ULL * 20000ULL, &lp1, &lp2) != LP_DROP)
+            return false;
+        if (_hpcsf_split_cofactor(10007ULL, 100u, 20000ULL, 20000ULL * 20000ULL, &lp1, &lp2) != LP_ONE || lp1 != 10007ULL)
+            return false;
+        if (_hpcsf_split_cofactor(101ULL * 103ULL, 100u, 20000ULL, 20000ULL * 20000ULL, &lp1, &lp2) != LP_TWO ||
+            lp1 != 101ULL || lp2 != 103ULL)
+            return false;
+        if (_hpcsf_split_cofactor(max_cof + 1ULL, max_fb_p, lpb, max_cof, &lp1, &lp2) != LP_DROP)
+            return false;
+    }
+
+    {
+        SiqsCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        hpcsf_set_u64(&ctx.n, 1000000000039ULL);
+        ctx.fb_size = 16u;
+        ctx.target_rels = 64u;
+
+        SiqsCollector col;
+        memset(&col, 0, sizeof(col));
+        col.ctx = &ctx;
+        InitializeCriticalSection(&col.lock);
+        bool ok = _hpcsf_lpg_init(&col.lp_graph, 16u, 16u, 16u);
+        col.acc_exp   = (uint32_t *)calloc(ctx.fb_size, sizeof(uint32_t));
+        col.acc_stamp = (uint32_t *)calloc(ctx.fb_size, sizeof(uint32_t));
+        col.acc_used  = (uint32_t *)malloc((size_t)ctx.fb_size * sizeof(uint32_t));
+        col.acc_out_cap = 32u;
+        col.acc_out   = (ExpPair *)malloc((size_t)col.acc_out_cap * sizeof(ExpPair));
+        if (!ok || !col.acc_exp || !col.acc_stamp || !col.acc_used || !col.acc_out) {
+            ok = false;
+            goto st2lp_cleanup;
+        }
+
+        hpcsf_value x;
+        ExpPair e1[2] = { { 1, 2 }, { 3, 1 } };
+        ExpPair e2[2] = { { 1, 1 }, { 4, 3 } };
+        ExpPair e3[1] = { { 3, 5 } };
+
+        hpcsf_set_u64(&x, 1001ULL);
+        _hpcsf_submit_relation(&col, &x, true, e1, 2u, LP_ONE, 101ULL, 1ULL);
+        _hpcsf_submit_relation(&col, &x, true, e1, 2u, LP_ONE, 101ULL, 1ULL);
+        if (col.num_full != 0u || col.lp_graph.dup_2cycles != 1u) { ok = false; goto st2lp_cleanup; }
+
+        hpcsf_set_u64(&x, 1002ULL);
+        _hpcsf_submit_relation(&col, &x, false, e2, 2u, LP_ONE, 101ULL, 1ULL);
+        if (col.num_full != 1u) { ok = false; goto st2lp_cleanup; }
+        {
+            const FullRel *fr = &col.full_rels[0];
+            uint64_t ex_x = (1001ULL * 1002ULL) % 1000000000039ULL;
+            if (hpcsf_to_u64(&fr->x_mod_n) != ex_x || !fr->neg || fr->n_lps != 1u || fr->lps[0] != 101ULL)
+                { ok = false; goto st2lp_cleanup; }
+            uint32_t sums[16] = {0};
+            for (uint32_t i = 0; i < fr->n_pairs; i++) sums[fr->pairs[i].fb_idx] += fr->pairs[i].exp;
+            if (sums[1] != 3u || sums[3] != 1u || sums[4] != 3u) { ok = false; goto st2lp_cleanup; }
+        }
+
+        hpcsf_set_u64(&x, 11ULL);
+        _hpcsf_submit_relation(&col, &x, true,  e1, 2u, LP_ONE, 211ULL, 1ULL);
+        hpcsf_set_u64(&x, 13ULL);
+        _hpcsf_submit_relation(&col, &x, true,  e2, 2u, LP_ONE, 223ULL, 1ULL);
+        hpcsf_set_u64(&x, 17ULL);
+        _hpcsf_submit_relation(&col, &x, false, e3, 1u, LP_TWO, 211ULL, 223ULL);
+        if (col.num_full != 2u) { ok = false; goto st2lp_cleanup; }
+        {
+            const FullRel *fr = &col.full_rels[1];
+            uint64_t ex_x = 11ULL * 13ULL * 17ULL;
+            if (hpcsf_to_u64(&fr->x_mod_n) != ex_x || fr->neg || fr->n_lps != 2u)
+                { ok = false; goto st2lp_cleanup; }
+            if (fr->lps[0] * fr->lps[1] != 211ULL * 223ULL) { ok = false; goto st2lp_cleanup; }
+            uint32_t sums[16] = {0};
+            for (uint32_t i = 0; i < fr->n_pairs; i++) sums[fr->pairs[i].fb_idx] += fr->pairs[i].exp;
+            if (sums[1] != 3u || sums[3] != 6u || sums[4] != 3u) { ok = false; goto st2lp_cleanup; }
+        }
+
+        hpcsf_set_u64(&x, 2ULL);
+        _hpcsf_submit_relation(&col, &x, false, e1, 2u, LP_TWO, 307ULL, 311ULL);
+        hpcsf_set_u64(&x, 3ULL);
+        _hpcsf_submit_relation(&col, &x, true,  e2, 2u, LP_TWO, 313ULL, 317ULL);
+        hpcsf_set_u64(&x, 5ULL);
+        _hpcsf_submit_relation(&col, &x, false, e3, 1u, LP_TWO, 311ULL, 313ULL);
+        hpcsf_set_u64(&x, 7ULL);
+        _hpcsf_submit_relation(&col, &x, true,  e3, 1u, LP_TWO, 307ULL, 317ULL);
+        if (col.num_full != 3u) { ok = false; goto st2lp_cleanup; }
+        {
+            const FullRel *fr = &col.full_rels[2];
+            if (hpcsf_to_u64(&fr->x_mod_n) != 210ULL || fr->neg || fr->n_lps != 4u)
+                { ok = false; goto st2lp_cleanup; }
+            uint64_t lprod = fr->lps[0] * fr->lps[1] * fr->lps[2] * fr->lps[3];
+            if (lprod != 307ULL * 311ULL * 313ULL * 317ULL) { ok = false; goto st2lp_cleanup; }
+            uint32_t sums[16] = {0};
+            for (uint32_t i = 0; i < fr->n_pairs; i++) sums[fr->pairs[i].fb_idx] += fr->pairs[i].exp;
+            if (sums[1] != 3u || sums[3] != 11u || sums[4] != 3u) { ok = false; goto st2lp_cleanup; }
+        }
+
+        for (uint64_t k = 0; k < 80ULL; k++) {
+            hpcsf_set_u64(&x, 2000ULL + k);
+            _hpcsf_submit_relation(&col, &x, false, e3, 1u, LP_TWO, 10000ULL + 2ULL * k, 10002ULL + 2ULL * k);
+        }
+        hpcsf_set_u64(&x, 9001ULL);
+        _hpcsf_submit_relation(&col, &x, false, e3, 1u, LP_ONE, 10080ULL, 1ULL);
+        if (col.lp_graph.parent[0] != UINT32_MAX || _hpcsf_lpg_find(&col.lp_graph, 0u) != 0u)
+            { ok = false; goto st2lp_cleanup; }
+        hpcsf_set_u64(&x, 9002ULL);
+        _hpcsf_submit_relation(&col, &x, true, e3, 1u, LP_ONE, 10000ULL, 1ULL);
+        if (col.num_full != 4u || col.lp_graph.parent[0] != UINT32_MAX)
+            { ok = false; goto st2lp_cleanup; }
+        if (col.full_rels[3].n_lps != 41u || !col.full_rels[3].neg)
+            { ok = false; goto st2lp_cleanup; }
+        uint32_t v307 = _hpcsf_lpg_get_vertex(&col.lp_graph, 307ULL);
+        if (v307 == 0u || v307 == UINT32_MAX || col.lp_graph.vert_prime[v307] != 307ULL)
+            { ok = false; goto st2lp_cleanup; }
+
+    st2lp_cleanup:
+        for (uint32_t i = 0; i < col.num_full; i++) {
+            free(col.full_rels[i].pairs);
+            free(col.full_rels[i].lps);
+        }
+        free(col.full_rels);
+        _hpcsf_lpg_free(&col.lp_graph);
+        free(col.acc_exp);
+        free(col.acc_stamp);
+        free(col.acc_used);
+        free(col.acc_out);
+        DeleteCriticalSection(&col.lock);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /* --------------------------------------------------------------------------
  * Extract factor from a single dependency relation-index bitset
  * -------------------------------------------------------------------------- */
@@ -1448,38 +2115,50 @@ bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_pr
     }
     if (lpb > 0x7FFFFFFFULL) lpb = 0x7FFFFFFFULL;
     ctx.lp_bound = lpb;
+    ctx.max_cofactor = lpb * lpb;
 
+    /* 2LP threshold: allow controlled slack above single-LP log2 bound */
     double lp_log2 = log2((double)ctx.lp_bound);
-    double thr_f = (est_q_log2 - lp_log2 - skip_bias - fudge) * ctx.log_scale;
+    double lp2_slack = (bits >= 180) ? 14.0 : ((bits >= 140) ? 8.0 : 5.0);
+    double eff_lp_log2 = lp_log2 + lp2_slack;
+    double thr_f = (est_q_log2 - eff_lp_log2 - skip_bias - fudge) * ctx.log_scale;
     if (thr_f < 10.0) thr_f = 10.0;
     if (thr_f > 220.0) thr_f = 220.0;
     ctx.thresh = (uint8_t)thr_f;
 
-    ctx.target_rels = fb_len + 32;
+    ctx.target_rels = fb_len + 64;
 
     if (params && params->verbose) {
-        printf("[SIQS] k=%u, bits(kN)=%d, FB=%u (B=%u, skip<%u, bkt>=%u), M=%u, s=%u, scale=%.2f, thresh=%u, LP=%llu, target=%u\n",
+        printf("[SIQS] k=%u, bits(kN)=%d, FB=%u (B=%u, skip<%u, bkt>=%u), M=%u, s=%u, scale=%.2f, thresh=%u, LP=%llu (2LP<=%llu), target=%u\n",
                ctx.k, bits, fb_len, ctx.max_fb_p, small_skip, SIQS_BLK_SZ,
                ctx.sieve_half, ctx.s, ctx.log_scale, (unsigned)ctx.thresh,
-               (unsigned long long)ctx.lp_bound, ctx.target_rels);
+               (unsigned long long)ctx.lp_bound, (unsigned long long)ctx.max_cofactor, ctx.target_rels);
     }
 
-    /* Scale hash table size with factor base */
-    uint32_t nbuckets = 1u << 18;
-    while (nbuckets < fb_len * 32u && nbuckets < (1u << 21)) nbuckets <<= 1;
+    /* Scale initial 2LP cycle-graph hash table with factor base */
+    uint32_t nbuckets = 1u << 16;
+    while (nbuckets < fb_len * 16u && nbuckets < (1u << 21)) nbuckets <<= 1;
 
     SiqsCollector col;
     memset(&col, 0, sizeof(col));
     col.ctx = &ctx;
     InitializeCriticalSection(&col.lock);
-    col.lp_buckets = (uint64_t *)malloc((size_t)nbuckets * sizeof(uint64_t));
-    if (!col.lp_buckets) {
+    bool lpg_ok = _hpcsf_lpg_init(&col.lp_graph, nbuckets, fb_len * 4u + 1024u, fb_len * 4u + 1024u);
+    col.acc_exp   = (uint32_t *)calloc(fb_len, sizeof(uint32_t));
+    col.acc_stamp = (uint32_t *)calloc(fb_len, sizeof(uint32_t));
+    col.acc_used  = (uint32_t *)malloc((size_t)fb_len * sizeof(uint32_t));
+    col.acc_out_cap = 256u;
+    col.acc_out   = (ExpPair *)malloc((size_t)col.acc_out_cap * sizeof(ExpPair));
+    if (!lpg_ok || !col.acc_exp || !col.acc_stamp || !col.acc_used || !col.acc_out) {
+        _hpcsf_lpg_free(&col.lp_graph);
+        free(col.acc_exp);
+        free(col.acc_stamp);
+        free(col.acc_used);
+        free(col.acc_out);
         DeleteCriticalSection(&col.lock);
         free(ctx.fb);
         return false;
     }
-    for (uint32_t i = 0; i < nbuckets; i++) col.lp_buckets[i] = UINT64_MAX;
-    col.lp_bucket_mask = nbuckets - 1u;
     col.deadline_sec = (params && params->timeout_sec > 0.0) ? (hpcsf_now_sec() + params->timeout_sec) : 0.0;
 
     int nthreads = (params && params->num_threads > 0) ? params->num_threads : 1;
@@ -1502,15 +2181,19 @@ bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_pr
         stats_out->fb_size = fb_len;
         stats_out->sieve_half = ctx.sieve_half;
         stats_out->full_rels = col.num_full;
-        stats_out->partial_rels = col.num_part;
+        stats_out->partial_rels = col.lp_graph.n_edges;
         stats_out->poly_a_count = (uint32_t)col.poly_a_count;
         stats_out->sieve_sec = t_sieve_end - t_start;
+        stats_out->lp_cycles = (uint32_t)col.lp_cycle_count;
     }
 
     if (params && params->verbose) {
-        printf("[SIQS] Sieve done in %.3fs: %u full (%ld pure + %ld paired), %u partial, %ld poly-a, %ld cand-hits\n",
-               t_sieve_end - t_start, col.num_full, (long)col.pure_full_count, (long)col.paired_full_count,
-               col.num_part, (long)col.poly_a_count, (long)col.cand_hits);
+        printf("[SIQS] Sieve done in %.3fs: %u full (%ld pure + %ld sq + %ld cycles), %u partial (%ld 1LP + %ld 2LP, %u verts, %u drop), %ld poly-a, %ld cand-hits\n",
+               t_sieve_end - t_start, col.num_full,
+               (long)col.pure_full_count, (long)col.sq_full_count, (long)col.lp_cycle_count,
+               col.lp_graph.n_edges, (long)col.part_1lp_count, (long)col.part_2lp_count,
+               col.lp_graph.n_verts, col.lp_graph.dropped_long_cycles,
+               (long)col.poly_a_count, (long)col.cand_hits);
         printf("[SIQS] Thread-sum profile: setup=%.2fs switch=%.2fs sieve+scan=%.2fs check(hits)=%.2fs\n",
                (double)col.t_setup_us / 1e6, (double)col.t_switch_us / 1e6,
                (double)col.t_sieve_us / 1e6, (double)col.t_check_us / 1e6);
@@ -1715,9 +2398,11 @@ bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_pr
         free(col.full_rels[i].lps);
     }
     free(col.full_rels);
-    for (uint32_t i = 0; i < col.num_part; i++) free(col.partials[i].pairs);
-    free(col.partials);
-    free(col.lp_buckets);
+    _hpcsf_lpg_free(&col.lp_graph);
+    free(col.acc_exp);
+    free(col.acc_stamp);
+    free(col.acc_used);
+    free(col.acc_out);
     DeleteCriticalSection(&col.lock);
     free(ctx.fb);
     return found;
