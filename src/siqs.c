@@ -646,6 +646,7 @@ static bool _hpcsf_lpg_insert_or_cycle(SiqsLpGraph *g,
     uint32_t len_u = 0;
     uint32_t cur = u;
     for (;;) {
+        if (len_u >= g->n_verts) { g->dropped_long_cycles++; return false; }
         if (!_hpcsf_lpg_ensure_path_cap(g, len_u + 1u)) return false;
         g->path_u_v[len_u] = cur;
         uint32_t pe = g->parent_edge[cur];
@@ -658,6 +659,7 @@ static bool _hpcsf_lpg_insert_or_cycle(SiqsLpGraph *g,
     uint32_t len_v = 0;
     cur = v;
     for (;;) {
+        if (len_v >= g->n_verts) { g->dropped_long_cycles++; return false; }
         if (!_hpcsf_lpg_ensure_path_cap(g, len_v + 1u)) return false;
         g->path_v_v[len_v] = cur;
         uint32_t pe = g->parent_edge[cur];
@@ -2194,9 +2196,11 @@ bool hpcsf_factor_siqs(hpcsf_value *factor, const hpcsf_value *n, const hpcsf_pr
                col.lp_graph.n_edges, (long)col.part_1lp_count, (long)col.part_2lp_count,
                col.lp_graph.n_verts, col.lp_graph.dropped_long_cycles,
                (long)col.poly_a_count, (long)col.cand_hits);
+        fflush(stdout);
         printf("[SIQS] Thread-sum profile: setup=%.2fs switch=%.2fs sieve+scan=%.2fs check(hits)=%.2fs\n",
                (double)col.t_setup_us / 1e6, (double)col.t_switch_us / 1e6,
                (double)col.t_sieve_us / 1e6, (double)col.t_check_us / 1e6);
+        fflush(stdout);
     }
 
     bool found = false;
