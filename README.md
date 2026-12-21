@@ -2,7 +2,7 @@
 
 A fast, zero-dependency pure-C integer/semiprime factorization engine built for x64 Windows with MSVC intrinsics, AVX2 SIMD, Win32 multi-threading, and runtime-loaded OpenCL GPU acceleration (targeting NVIDIA RTX 3070).
 
-> **Status:** `v0.1.0-alpha.2` (in development on `feature/v0.1.0-alpha.2-siqs-scaling`).
+> **Status:** `v0.1.0-alpha.2` (development on `main`; experimental GNFS integrated).
 > **Naming convention:** core integer type `hpcsf_value`, public API prefixed `hpcsf_`, internal helpers prefixed `_hpcsf_`.
 > **License:** [MIT](LICENSE).
 
@@ -57,7 +57,7 @@ build\hpcsf.exe --method gnfs --gnfs-sqrt hensel 1000000000100000000002379
 build\hpcsf.exe --method gnfs --gnfs-sqrt verify 1000000000100000000002379
 ```
 
-Auto mode uses norm-aligned multi-prime CRT for odd-degree monic polynomials and the Hensel backend for even degrees. `verify` compares CRT and Hensel roots up to a global sign. CRT evaluates the finite-field square roots independently across Win32 workers, reconstructs the centered coefficients, and certifies the exact polynomial identity using additional distinct primes and an integer coefficient bound. Both paths still require the final square congruence before GCD extraction. CRT reconstruction is limited by the fixed bigint width and available prime table. The current line-sieve implementation is experimental. See [the square-root design and verified 80-bit benchmark](docs/GNFS_SQRT.md).
+Auto mode uses norm-aligned multi-prime CRT for odd-degree monic polynomials and the Hensel backend for even degrees. `verify` compares CRT and Hensel roots up to a global sign. CRT evaluates the finite-field square roots independently across Win32 workers, reconstructs the centered coefficients, and certifies the exact polynomial identity using additional distinct primes and an integer coefficient bound. Both paths still require the final square congruence before GCD extraction. CRT reconstruction is limited by the fixed bigint width and available prime table. The current line-sieve implementation is experimental. See [the square-root design](docs/GNFS_SQRT.md) and [the integrated benchmark and relation-collection audit](docs/GNFS_BENCHMARKS.md).
 
 ## Measured Balanced Semiprime Benchmarks (`v0.1.0-alpha.2`)
 
