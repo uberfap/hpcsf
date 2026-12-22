@@ -76,3 +76,14 @@ For controlled GNFS experiments, `--gnfs-sieve Br Ba A Bmax rSlack aSlack`
 overrides the two smoothness bounds, sieve half-width, b-line budget and
 quarter-log2 threshold slacks. Default settings are unchanged. See
 [the benchmark audit](docs/GNFS_BENCHMARKS.md) for reproducible examples.
+
+An optional experimental wider build leaves the normal binary unchanged:
+
+```bat
+build.bat wide
+build\wide\hpcsf.exe --method gnfs --gnfs-sqrt verify --gnfs-sieve 8000 8000 262144 5000 80 64 -t 4 1000000000000000012000000000000000027
+```
+
+The wider binary uses 256 limbs (16384 bits), versus 128 (8192 bits)
+by default. It increases storage for every bigint; it is not a substitute
+for reduced algebraic products or scalable reconstruction.

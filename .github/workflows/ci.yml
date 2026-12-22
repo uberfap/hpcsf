@@ -45,6 +45,20 @@ jobs:
           if %errorlevel% neq 2 exit /b 1
           exit /b 0
 
+      - name: Build experimental 16384-bit binary
+        shell: cmd
+        run: |
+          if not exist build\wide mkdir build\wide
+          cl /nologo /O2 /Oi /Ot /GL /arch:AVX2 /W4 /D_CRT_SECURE_NO_WARNINGS /DHPCSF_MAX_LIMBS=256 /Fe:build\wide\hpcsf.exe /Fo:build\wide\ src\main.c src\bigint.c src\modmath.c src\trial_rho.c src\ecm.c src\ecm_gpu.c src\linalg.c src\siqs.c src\gnfs_poly.c src\gnfs_fb.c src\gnfs_sieve.c src\gnfs_sqrt.c src\gnfs.c /link /LTCG
+
+      - name: Wide bigint test suite
+        shell: cmd
+        run: build\wide\hpcsf.exe --test
+
+      - name: GNFS 120-bit wide CRT and Hensel parity
+        shell: cmd
+        run: build\wide\hpcsf.exe --method gnfs --gnfs-sqrt verify --gnfs-sieve 8000 8000 262144 5000 80 64 -t 4 1000000000000000012000000000000000027
+
       - name: Run GPU probe
         shell: cmd
         run: build\hpcsf.exe --gpu-info

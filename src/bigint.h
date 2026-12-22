@@ -10,8 +10,11 @@
 extern "C" {
 #endif
 
-/* Maximum supported integer width: 128 limbs * 64 bits = 8192 bits */
+/* Default 8192 bits; optional 16384-bit experimental build.
+ * All translation units must use the same limb count. */
+#ifndef HPCSF_MAX_LIMBS
 #define HPCSF_MAX_LIMBS 128
+#endif
 #define HPCSF_MAX_BITS  (HPCSF_MAX_LIMBS * 64)
 
 typedef struct {

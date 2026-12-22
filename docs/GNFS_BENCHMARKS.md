@@ -147,3 +147,16 @@ and dependency size, not merely relation coverage. Further development
 should preserve exact polynomial certificates and the final square
 congruence, and compare any larger-capacity implementation against
 shorter dependencies/reduced algebraic products.
+
+### 120-bit reconstruction capacity experiment
+
+The identical 8000-bound sweep with a 256-limb build retains 2217 full
+relations, a 2105x1947 matrix and 35 valid dependencies. The first
+dependency (1062 relations) reconstructs coefficients of bit lengths
+10141, 10159, 10151 with 499 inert primes and 1288 additional certificate
+primes (35740 certified bits). CRT alone verifies both prime factors in
+9.62s; CRT/Hensel verify agrees up to sign and verifies X^2=Y^2 modulo N
+in 10.91s (single local runs), with Hensel lift modulus 15655 bits.
+Both return 1000000000000000003 * 1000000000000000009. All 24 wide-build
+tests passed. This is a verified 120-bit fixture, not a general 120-bit
+coverage guarantee. The default 128-limb build is unchanged.
