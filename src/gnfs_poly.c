@@ -189,31 +189,56 @@ static double _cubic_score(const hpcsf_gnfs_poly *f, int32_t A, uint32_t B,
     return total / 128.0 - correction;
 }
 
-bool hpcsf_gnfs_poly_select_scored(hpcsf_gnfs_poly *out, const hpcsf_value *n,
-                                  int degree, int32_t A, uint32_t B, uint32_t ba,
-                                  double *before, double *after) {
-    if (!before || !after || A <= 0 || !B || !ba) return false;
-    *before = *after = 0.0;
-    if (!hpcsf_gnfs_poly_select_base_m(out, n, degree)) return false;
-    /* Other degrees and wider bases retain the baseline selector. */
-    if (out->degree != 3 || hpcsf_bitlen(&out->m) > 64) return true;
-    *before = *after = _cubic_score(out, A, B, ba);
+/* Slot zero is always the baseline; remaining slots are distinct candidates
+ * sorted by score. Keeping the baseline makes a pilot comparison possible. */
+uint32_t hpcsf_gnfs_poly_shortlist(hpcsf_gnfs_poly *out, double *scores, uint32_t cap,
+                                 const hpcsf_value *n, int degree, int32_t A,
+                                 uint32_t B, uint32_t ba) {
+    if (!out || !scores || !cap || A <= 0 || !B || !ba) return 0;
+    scores[0] = 0.0;
+    if (!hpcsf_gnfs_poly_select_base_m(&out[0], n, degree)) return 0;
+    if (out[0].degree != 3 || hpcsf_bitlen(&out[0].m) > 64) return 1;
+    scores[0] = _cubic_score(&out[0], A, B, ba);
+    if (cap == 1) return 1;
     hpcsf_value m, cand_m, root;
     if (!_hpcsf_iroot_floor(&m, n, 3) || hpcsf_bitlen(&m) > 64 ||
-        !_hpcsf_iroot_floor(&root, &m, 2)) return true;
+        !_hpcsf_iroot_floor(&root, &m, 2)) return 1;
     uint64_t base = hpcsf_to_u64(&m), step = hpcsf_to_u64(&root);
+    uint32_t count = 1;
     for (uint32_t i = 0; i < 4096; i++) {
         uint64_t offset = i < 2048 ? i : step * (i-2048) / 512;
         if (offset >= base || base-offset < 2) continue;
         hpcsf_set_u64(&cand_m, base-offset);
+        bool duplicate = false;
+        for (uint32_t j = 0; j < count; j++)
+            if (hpcsf_cmp(&out[j].m, &cand_m) == 0) { duplicate = true; break; }
+        if (duplicate) continue;
         hpcsf_gnfs_poly candidate;
         if (!_base_m_candidate(&candidate, n, &cand_m, 3)) continue;
         double score = _cubic_score(&candidate, A, B, ba);
-        if (score < *after) {
-            *after = score;
-            *out = candidate;
+        if (score >= scores[0]) continue;
+        uint32_t pos = 1;
+        while (pos < count && scores[pos] <= score) pos++;
+        if (pos == cap) continue;
+        if (count < cap) count++;
+        for (uint32_t j = count-1; j > pos; j--) {
+            out[j] = out[j-1]; scores[j] = scores[j-1];
         }
+        out[pos] = candidate; scores[pos] = score;
     }
+    return count;
+}
+
+bool hpcsf_gnfs_poly_select_scored(hpcsf_gnfs_poly *out, const hpcsf_value *n,
+                                  int degree, int32_t A, uint32_t B, uint32_t ba,
+                                  double *before, double *after) {
+    if (!out || !before || !after) return false;
+    hpcsf_gnfs_poly candidates[2];
+    double scores[2];
+    uint32_t count = hpcsf_gnfs_poly_shortlist(candidates, scores, 2, n, degree, A, B, ba);
+    if (!count) return false;
+    *before = scores[0]; *after = scores[count-1];
+    *out = candidates[count-1];
     return true;
 }
 
@@ -310,5 +335,17 @@ bool hpcsf_gnfs_poly_selftest(void) {
         !hpcsf_gnfs_poly_select_scored(&poly, &n, 3, 262144, 1649, 8000, &before, &after) ||
         !hpcsf_gnfs_poly_verify(&poly, &n) || !_has_inert_witness(&poly) ||
         !(before - after > 5.0)) return false;
+    hpcsf_gnfs_poly list[4];
+    double scores[4];
+    uint32_t count = hpcsf_gnfs_poly_shortlist(list, scores, 4, &n, 3, 262144, 1649, 8000);
+    if (count != 4 || hpcsf_cmp(&list[1].m, &poly.m) != 0 ||
+        scores[0] != before || scores[1] != after) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!hpcsf_gnfs_poly_verify(&list[i], &n) || !_has_inert_witness(&list[i])) return false;
+        if (i && scores[i] >= scores[0]) return false;
+        if (i > 1 && scores[i] < scores[i-1]) return false;
+        for (uint32_t j = 0; j < i; j++)
+            if (hpcsf_cmp(&list[i].m, &list[j].m) == 0) return false;
+    }
     return true;
 }

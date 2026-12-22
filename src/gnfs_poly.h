@@ -24,6 +24,11 @@ bool hpcsf_gnfs_poly_select_base_m(hpcsf_gnfs_poly *out,
                                    const hpcsf_value *n,
                                    int degree);
 
+/* Baseline in slot zero, then up to cap-1 distinct better-scoring cubics. */
+uint32_t hpcsf_gnfs_poly_shortlist(hpcsf_gnfs_poly *out, double *scores, uint32_t cap,
+                                 const hpcsf_value *n, int degree, int32_t A,
+                                 uint32_t B, uint32_t ba);
+
 /* Experimental cubic scoring. Baseline retained if no candidate scores better. */
 bool hpcsf_gnfs_poly_select_scored(hpcsf_gnfs_poly *out, const hpcsf_value *n,
                                   int degree, int32_t A, uint32_t B, uint32_t ba,
