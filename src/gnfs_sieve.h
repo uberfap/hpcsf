@@ -19,6 +19,7 @@ typedef struct {
     uint32_t rfb_n;
     uint32_t *afb_idx;       /* sparse odd-exponent algebraic FB indices */
     uint32_t afb_n;
+    uint32_t rational_lp; /* pending rational prime outside the base, or 0 */
 } hpcsf_gnfs_rel;
 
 typedef struct {
@@ -27,6 +28,7 @@ typedef struct {
     uint32_t cap;
     uint64_t cand_hits;
     uint32_t lines_sieved;
+    uint32_t lp_partial, lp_distinct;
 } hpcsf_gnfs_rel_set;
 
 typedef struct {
@@ -37,14 +39,19 @@ typedef struct {
     uint8_t  r_slack;        /* rational threshold slack (in quantized log2 units) */
     uint8_t  a_slack;        /* algebraic threshold slack (in quantized log2 units) */
     bool     verbose;
+    uint32_t rational_lp_bound; /* 0 = full smooth only */
 } hpcsf_gnfs_sieve_params;
 
-/* Run line sieve for full smooth relations (no large primes yet). */
+/* Full smooth and optional single-rational-large-prime rows. */
 bool hpcsf_gnfs_line_sieve(hpcsf_gnfs_rel_set *out,
                            const hpcsf_gnfs_poly *poly,
                            const hpcsf_gnfs_fb *fb,
                            const hpcsf_gnfs_sieve_params *params);
 
+/* Append distinct pending rational primes to the base and to each row's
+ * parity indices. Singleton filtering then removes unmatched rows. */
+bool hpcsf_gnfs_promote_rational_lps(hpcsf_gnfs_rel_set *rs, hpcsf_gnfs_fb *fb,
+                                    const hpcsf_gnfs_poly *poly);
 void hpcsf_gnfs_rel_set_free(hpcsf_gnfs_rel_set *rs);
 
 bool hpcsf_gnfs_sieve_selftest(void);

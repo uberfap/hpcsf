@@ -18,7 +18,8 @@ static bool _select_pilot(hpcsf_gnfs_poly *out, const hpcsf_value *n,
     uint32_t best = UINT32_MAX, best_rows = 0, best_cols = 1;
     hpcsf_gnfs_sieve_params sp = {
         cfg->sieve_a, cfg->b_max < PILOT_LINES ? cfg->b_max : PILOT_LINES,
-        UINT32_MAX, cfg->skip_p, cfg->r_slack, cfg->a_slack, false
+        UINT32_MAX, cfg->skip_p, cfg->r_slack, cfg->a_slack, false,
+        cfg->rational_lp && cfg->br <= 1500000u ? cfg->br*16u : 0
     };
     double started = hpcsf_now_sec();
     for (uint32_t i = 0; i < count; i++) {
@@ -30,7 +31,7 @@ static bool _select_pilot(hpcsf_gnfs_poly *out, const hpcsf_value *n,
         bool ok = hpcsf_gnfs_line_sieve(&rs, &candidates[i], &fb, &sp);
         hpcsf_gnfs_fb_free(&fb);
         if (!ok) continue;
-        uint32_t rows = rs.len;
+        uint32_t rows = rs.len-rs.lp_distinct;
         hpcsf_gnfs_rel_set_free(&rs);
         if (cfg->verbose) {
             char m[HPCSF_MAX_BITS / 3 + 3];
@@ -121,6 +122,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     sp.r_slack = cfg.r_slack;
     sp.a_slack = cfg.a_slack;
     sp.verbose = cfg.verbose;
+    sp.rational_lp_bound = cfg.rational_lp && cfg.br <= 1500000u ? cfg.br*16u : 0;
 
     double sieve_started = hpcsf_now_sec();
     hpcsf_gnfs_rel_set rs;
@@ -129,6 +131,12 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         return false;
     }
     if (cfg.verbose) printf("[GNFS] Relation collection time=%.6fs\n", hpcsf_now_sec() - sieve_started);
+    if (!hpcsf_gnfs_promote_rational_lps(&rs, &fb, &poly)) {
+        hpcsf_gnfs_rel_set_free(&rs);
+        hpcsf_gnfs_fb_free(&fb);
+        return false;
+    }
+    ncols = 1u + fb.rfb_len + fb.afb_len + fb.qcb_len;
     /* A nominal row deficit does not rule out a nontrivial nullspace.
      * Even a matrix with more surviving columns than rows can be rank deficient. */
     if (rs.len == 0) {

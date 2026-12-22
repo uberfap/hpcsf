@@ -1,4 +1,5 @@
 #include "gnfs_sieve.h"
+#include "gnfs_sqrt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,6 +211,7 @@ static bool _rel_set_push(hpcsf_gnfs_rel_set *rs,
     rel->qc_mask = qc_mask;
     rel->rfb_n = r_n;
     rel->afb_n = a_n;
+    rel->rational_lp = 0;
     rel->rfb_idx = (r_n > 0) ? (uint32_t *)malloc((size_t)r_n * sizeof(uint32_t)) : NULL;
     rel->afb_idx = (a_n > 0) ? (uint32_t *)malloc((size_t)a_n * sizeof(uint32_t)) : NULL;
     if ((r_n && !rel->rfb_idx) || (a_n && !rel->afb_idx)) {
@@ -229,6 +231,11 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
     if (!out || !poly || !fb || !params || params->sieve_a <= 0) return false;
     memset(out, 0, sizeof(*out));
 
+    uint32_t lp_bound = params->rational_lp_bound;
+    if (lp_bound > 24000000u) return false;
+    uint8_t *lp_seen = lp_bound ? calloc((size_t)lp_bound + 1, 1) : NULL;
+    if (lp_bound && !lp_seen) return false;
+    uint32_t rmax = fb->rfb_len ? fb->rfb[fb->rfb_len-1].p : 0;
     int32_t A = params->sieve_a;
     uint32_t width = (uint32_t)A * 2u + 1u;
     uint8_t *rsieve = (uint8_t *)malloc(width);
@@ -238,7 +245,7 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
     gnfs_trial_entry *r_trial = (gnfs_trial_entry *)calloc(fb->rfb_len ? fb->rfb_len : 1, sizeof(*r_trial));
     gnfs_trial_entry *a_trial = (gnfs_trial_entry *)calloc(fb->afb_len ? fb->afb_len : 1, sizeof(*a_trial));
     if (!rsieve || !asieve || !r_idx || !a_idx || !r_trial || !a_trial) {
-        free(rsieve); free(asieve); free(r_idx); free(a_idx); free(r_trial); free(a_trial);
+        free(rsieve); free(asieve); free(r_idx); free(a_idx); free(r_trial); free(a_trial); free(lp_seen);
         return false;
     }
 
@@ -255,7 +262,7 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
     uint32_t skip_p = (params->skip_p > 0) ? params->skip_p : 32u;
     uint32_t r_log_base = (uint32_t)(hpcsf_bitlen(&poly->m) * 4);
 
-    for (uint32_t b = 1; b <= params->b_max && out->len < params->target_rels; b++) {
+    for (uint32_t b = 1; b <= params->b_max && out->len - out->lp_distinct < params->target_rels; b++) {
         memset(rsieve, 0, width);
         memset(asieve, 0, width);
 
@@ -298,10 +305,10 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
         uint8_t rthresh = (rt < 1) ? 1u : ((rt > 255) ? 255u : (uint8_t)rt);
         uint8_t athresh = (at < 1) ? 1u : ((at > 255) ? 255u : (uint8_t)at);
 
-        for (uint32_t base = 0; base < width && out->len < params->target_rels;) {
+        for (uint32_t base = 0; base < width && out->len - out->lp_distinct < params->target_rels;) {
             uint32_t count = width - base < 32 ? width - base : 32;
             uint32_t mask = _candidate_mask(rsieve + base, asieve + base, count, rthresh, athresh, fast);
-            while (mask && out->len < params->target_rels) {
+            while (mask && out->len - out->lp_distinct < params->target_rels) {
                 unsigned long bit;
                 _BitScanForward(&bit, mask);
                 mask &= mask - 1;
@@ -318,8 +325,14 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
                 hpcsf_gnfs_rational_norm(&rn, &r_neg, poly, a, b);
                 if (hpcsf_is_zero(&rn)) continue;
                 uint32_t r_n = 0;
-                if (!(fast ? _trial_div_hits(&rn, r_trial, fb->rfb_len, pos, r_idx, &r_n)
-                           : _trial_div_rfb(&rn, fb, r_idx, &r_n))) continue;
+                bool full_r = fast ? _trial_div_hits(&rn, r_trial, fb->rfb_len, pos, r_idx, &r_n)
+                                   : _trial_div_rfb(&rn, fb, r_idx, &r_n);
+                uint32_t lp = 0;
+                if (!full_r) {
+                    if (!lp_bound || hpcsf_cmp_u64(&rn, lp_bound) > 0 ||
+                        hpcsf_cmp_u64(&rn, rmax) <= 0) continue;
+                    lp = (uint32_t)hpcsf_to_u64(&rn);
+                }
 
                 hpcsf_gnfs_algebraic_norm(&an, poly, a, b);
                 if (hpcsf_is_zero(&an)) continue;
@@ -327,12 +340,18 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
                 if (!(fast ? _trial_div_hits(&an, a_trial, fb->afb_len, pos, a_idx, &a_n)
                            : _trial_div_afb(&an, fb, poly, a, b, a_idx, &a_n))) continue;
 
+                if (lp && !hpcsf_u64_is_prime(lp)) continue;
                 uint64_t qc;
                 if (!_compute_qc_mask(fb, a, b, &qc)) continue;
                 if (!_rel_set_push(out, a, b, r_neg, qc, r_idx, r_n, a_idx, a_n)) {
-                    free(rsieve); free(asieve); free(r_idx); free(a_idx); free(r_trial); free(a_trial);
+                    free(rsieve); free(asieve); free(r_idx); free(a_idx); free(r_trial); free(a_trial); free(lp_seen);
                     hpcsf_gnfs_rel_set_free(out);
                     return false;
+                }
+                if (lp) {
+                    out->rels[out->len-1].rational_lp = lp;
+                    out->lp_partial++;
+                    if (!lp_seen[lp]) { lp_seen[lp] = 1; out->lp_distinct++; }
                 }
             }
             base += count;
@@ -342,11 +361,13 @@ static bool _line_sieve(hpcsf_gnfs_rel_set *out,
 
     if (params->verbose) {
         printf("[GNFS] Line sieve: %u lines, %llu cand-hits, %u full rels\n",
-               out->lines_sieved, (unsigned long long)out->cand_hits, out->len);
+               out->lines_sieved, (unsigned long long)out->cand_hits, out->len - out->lp_partial);
+        if (lp_bound) printf("[GNFS LP] partials=%u primes=%u net rows=%u bound=%u\n",
+                            out->lp_partial, out->lp_distinct, out->len-out->lp_distinct, lp_bound);
         fflush(stdout);
     }
 
-    free(rsieve); free(asieve); free(r_idx); free(a_idx); free(r_trial); free(a_trial);
+    free(rsieve); free(asieve); free(r_idx); free(a_idx); free(r_trial); free(a_trial); free(lp_seen);
     return true;
 }
 
@@ -354,6 +375,61 @@ bool hpcsf_gnfs_line_sieve(hpcsf_gnfs_rel_set *out,
                            const hpcsf_gnfs_poly *poly, const hpcsf_gnfs_fb *fb,
                            const hpcsf_gnfs_sieve_params *params) {
     return _line_sieve(out, poly, fb, params, true);
+}
+
+typedef struct { uint32_t prime, row; } gnfs_lp_ref;
+static int _lp_ref_cmp(const void *va, const void *vb) {
+    const gnfs_lp_ref *a = va, *b = vb;
+    return a->prime < b->prime ? -1 : a->prime > b->prime ? 1 :
+           a->row < b->row ? -1 : a->row > b->row;
+}
+
+bool hpcsf_gnfs_promote_rational_lps(hpcsf_gnfs_rel_set *rs, hpcsf_gnfs_fb *fb,
+                                    const hpcsf_gnfs_poly *poly) {
+    if (!rs || !fb || !poly) return false;
+    if (!rs->lp_partial) return true;
+    if (rs->lp_distinct > UINT32_MAX-fb->rfb_len) return false;
+    gnfs_lp_ref *refs = malloc((size_t)rs->lp_partial * sizeof(*refs));
+    if (!refs) return false;
+    uint32_t count = 0;
+    for (uint32_t r = 0; r < rs->len; r++) if (rs->rels[r].rational_lp) {
+        if (count == rs->lp_partial) { free(refs); return false; }
+        refs[count++] = (gnfs_lp_ref){rs->rels[r].rational_lp, r};
+    }
+    if (count != rs->lp_partial) { free(refs); return false; }
+    qsort(refs, count, sizeof(*refs), _lp_ref_cmp);
+    uint32_t groups = 0;
+    for (uint32_t i = 0; i < count; i++)
+        if (!i || refs[i].prime != refs[i-1].prime) groups++;
+    if (groups != rs->lp_distinct) { free(refs); return false; }
+    uint32_t old_max = fb->rfb_len ? fb->rfb[fb->rfb_len-1].p : 0;
+    for (uint32_t i = 0; i < count; i++)
+        if ((!i || refs[i].prime != refs[i-1].prime) &&
+            (refs[i].prime <= old_max || !hpcsf_u64_is_prime(refs[i].prime))) {
+            free(refs); return false;
+        }
+    hpcsf_gnfs_rfb_entry *newbase = realloc(fb->rfb,
+        (size_t)(fb->rfb_len+groups) * sizeof(*newbase));
+    if (!newbase) { free(refs); return false; }
+    fb->rfb = newbase;
+    uint32_t idx = fb->rfb_len;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t p = refs[i].prime;
+        if (!i || p != refs[i-1].prime) {
+            idx = fb->rfb_len++;
+            fb->rfb[idx] = (hpcsf_gnfs_rfb_entry){0};
+            fb->rfb[idx].p = p;
+            fb->rfb[idx].r = (uint32_t)hpcsf_mod_u64(&poly->m, p);
+        }
+        hpcsf_gnfs_rel *rel = &rs->rels[refs[i].row];
+        uint32_t *np = realloc(rel->rfb_idx, (size_t)(rel->rfb_n+1) * sizeof(*np));
+        if (!np) { free(refs); return false; }
+        rel->rfb_idx = np;
+        rel->rfb_idx[rel->rfb_n++] = idx;
+        rel->rational_lp = 0;
+    }
+    free(refs);
+    return true;
 }
 
 void hpcsf_gnfs_rel_set_free(hpcsf_gnfs_rel_set *rs) {
@@ -367,11 +443,11 @@ void hpcsf_gnfs_rel_set_free(hpcsf_gnfs_rel_set *rs) {
 }
 
 static bool _same_relations(const hpcsf_gnfs_rel_set *a, const hpcsf_gnfs_rel_set *b) {
-    if (a->len != b->len || a->cand_hits != b->cand_hits || a->lines_sieved != b->lines_sieved) return false;
+    if (a->len != b->len || a->cand_hits != b->cand_hits || a->lines_sieved != b->lines_sieved || a->lp_partial != b->lp_partial || a->lp_distinct != b->lp_distinct) return false;
     for (uint32_t i = 0; i < a->len; i++) {
         const hpcsf_gnfs_rel *r = &a->rels[i], *s = &b->rels[i];
         if (r->a != s->a || r->b != s->b || r->r_neg != s->r_neg || r->qc_mask != s->qc_mask
-            || r->rfb_n != s->rfb_n || r->afb_n != s->afb_n) return false;
+            || r->rfb_n != s->rfb_n || r->afb_n != s->afb_n || r->rational_lp != s->rational_lp) return false;
         if (r->rfb_n && memcmp(r->rfb_idx, s->rfb_idx, r->rfb_n * sizeof(uint32_t))) return false;
         if (r->afb_n && memcmp(r->afb_idx, s->afb_idx, r->afb_n * sizeof(uint32_t))) return false;
     }
@@ -409,7 +485,7 @@ bool hpcsf_gnfs_sieve_selftest(void) {
     hpcsf_gnfs_fb fb;
     if (!hpcsf_gnfs_fb_build(&fb, &poly, &pt, 100, 100, 8)) { hpcsf_primes_free(&pt); return false; }
     bool ok = true;
-    for (unsigned trial = 0; trial < 2 && ok; trial++) {
+    for (unsigned trial = 0; trial < 3 && ok; trial++) {
         hpcsf_gnfs_sieve_params params = {0};
         params.sieve_a = 79; /* partial SIMD block */
         params.b_max = 15;
@@ -417,12 +493,40 @@ bool hpcsf_gnfs_sieve_selftest(void) {
         params.skip_p = trial ? 32 : 2;
         params.r_slack = 40;
         params.a_slack = 40;
+        if (trial == 2) params.rational_lp_bound = 1600;
         hpcsf_gnfs_rel_set fast = {0}, scalar = {0};
         ok = _line_sieve(&fast, &poly, &fb, &params, true)
           && _line_sieve(&scalar, &poly, &fb, &params, false)
           && fast.len > 0 && _same_relations(&fast, &scalar);
         hpcsf_gnfs_rel_set_free(&fast);
         hpcsf_gnfs_rel_set_free(&scalar);
+    }
+    /* Synthetic rational products: 101 * 404 = 202^2.
+     * An independent singleton 103 must not pass exponent parity. */
+    if (ok) {
+        hpcsf_gnfs_rel_set rs = {0};
+        uint32_t old_count = fb.rfb_len;
+        ok = _rel_set_push(&rs, 111, 1, false, 0, NULL, 0, NULL, 0)
+          && _rel_set_push(&rs, 414, 1, false, 0, NULL, 0, NULL, 0)
+          && _rel_set_push(&rs, 113, 1, false, 0, NULL, 0, NULL, 0);
+        if (ok) {
+            rs.rels[0].rational_lp = rs.rels[1].rational_lp = 101;
+            rs.rels[2].rational_lp = 103;
+            rs.lp_partial = 3; rs.lp_distinct = 2;
+            ok = hpcsf_gnfs_promote_rational_lps(&rs, &fb, &poly)
+              && fb.rfb_len == old_count+2
+              && fb.rfb[old_count].p == 101 && fb.rfb[old_count+1].p == 103
+              && rs.rels[0].rfb_idx[0] == old_count && rs.rels[1].rfb_idx[0] == old_count
+              && rs.rels[2].rfb_idx[0] == old_count+1;
+            if (ok) {
+                hpcsf_value n, x; hpcsf_set_u64(&n, 1011);
+                const uint32_t pair[2] = {0,1}, singleton[1] = {2};
+                ok = hpcsf_gnfs_rational_sqrt(&x, &n, &poly, &fb, &rs, pair, 2)
+                  && hpcsf_cmp_u64(&x, 202) == 0
+                  && !hpcsf_gnfs_rational_sqrt(&x, &n, &poly, &fb, &rs, singleton, 1);
+            }
+        }
+        hpcsf_gnfs_rel_set_free(&rs);
     }
     hpcsf_gnfs_fb_free(&fb);
     hpcsf_primes_free(&pt);
