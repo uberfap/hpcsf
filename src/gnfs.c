@@ -75,9 +75,11 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         return false;
     }
     if (cfg.verbose) printf("[GNFS] Relation collection time=%.6fs\n", hpcsf_now_sec() - sieve_started);
-    if (rs.len <= ncols) {
+    /* A nominal row deficit does not rule out a nontrivial nullspace.
+     * Even a matrix with more surviving columns than rows can be rank deficient. */
+    if (rs.len == 0) {
         if (cfg.verbose) {
-            printf("[GNFS] insufficient relations: %u <= %u\n", rs.len, ncols);
+            printf("[GNFS] no relations: %u (columns=%u)\n", rs.len, ncols);
         }
         hpcsf_gnfs_rel_set_free(&rs);
         hpcsf_gnfs_fb_free(&fb);
@@ -175,6 +177,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     free(col_wt);
 
     if (nactive == 0 || ncols_eff == 0) {
+        if (cfg.verbose) printf("[GNFS] no nonempty filtered matrix\n");
         free(row_alive);
         free(col_map);
         hpcsf_gnfs_rel_set_free(&rs);

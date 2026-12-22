@@ -27,6 +27,8 @@ typedef struct {
     uint32_t ecm_b1;
     uint32_t ecm_curves;
     hpcsf_gnfs_sqrt_mode gnfs_sqrt_mode;
+    bool gnfs_sieve_configured;
+    hpcsf_gnfs_params gnfs_sieve;
 } CliOpts;
 
 static int _hpcsf_get_default_threads(void) {
@@ -92,6 +94,14 @@ static bool _hpcsf_find_one_split(hpcsf_value *f, const hpcsf_value *n, const hp
         gp.skip_p = 2;
         gp.r_slack = 48;
         gp.a_slack = 64;
+        if (opts->gnfs_sieve_configured) {
+            gp.br = opts->gnfs_sieve.br;
+            gp.ba = opts->gnfs_sieve.ba;
+            gp.sieve_a = opts->gnfs_sieve.sieve_a;
+            gp.b_max = opts->gnfs_sieve.b_max;
+            gp.r_slack = opts->gnfs_sieve.r_slack;
+            gp.a_slack = opts->gnfs_sieve.a_slack;
+        }
         gp.verbose = opts->verbose;
         gp.sqrt_mode = opts->gnfs_sqrt_mode;
         gp.sqrt_threads = (unsigned)opts->threads;
@@ -474,7 +484,7 @@ static void _hpcsf_run_bench(const hpcsf_prime_table *pt, int threads, bool use_
         _hpcsf_make_next_prime(&q, cases[i].q_str);
         hpcsf_mul(&n, &p, &q);
 
-        CliOpts opts;
+        CliOpts opts = {0};
         opts.threads = threads;
         opts.verbose = false;
         opts.use_gpu = use_gpu;
@@ -511,12 +521,28 @@ static void _hpcsf_print_usage(void) {
     printf("  --no-gpu                 Disable OpenCL GPU ECM acceleration\n");
     printf("  --method <m>             auto | rho | ecm | siqs | gnfs | gpu-ecm\n");
     printf("  --gnfs-sqrt <mode>      auto | crt | hensel | verify\n");
+    printf("  --gnfs-sieve <Br> <Ba> <A> <Bmax> <rSlack> <aSlack>\n");
+    printf("                            Explicit experimental line-sieve parameters\n");
     printf("  --b1 <val>               ECM Stage 1 bound override\n");
     printf("  --curves <val>           ECM curve count override\n");
 }
 
+/* Strict unsigned decimal parser for explicitly bounded experimental controls. */
+static bool _parse_bounded_u32(const char *s, uint32_t min, uint32_t max, uint32_t *out) {
+    uint64_t value = 0;
+    if (!s || !*s) return false;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return false;
+        value = value * 10u + (uint32_t)(*s - '0');
+        if (value > max) return false;
+    }
+    if (value < min) return false;
+    *out = (uint32_t)value;
+    return true;
+}
+
 int main(int argc, char **argv) {
-    CliOpts opts;
+    CliOpts opts = {0};
     opts.threads = _hpcsf_get_default_threads();
     opts.verbose = false;
     opts.use_gpu = true;
@@ -557,6 +583,25 @@ int main(int argc, char **argv) {
             else if (strcmp(mode, "hensel") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_HENSEL;
             else if (strcmp(mode, "verify") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_VERIFY;
             else { fprintf(stderr, "Unknown GNFS square-root mode: %s\n", mode); return 2; }
+        } else if (strcmp(argv[i], "--gnfs-sieve") == 0) {
+            uint32_t v[6];
+            const uint32_t lo[6] = {2, 2, 1, 1, 0, 0};
+            const uint32_t hi[6] = {1500000, 1500000, 1000000, 1000000, 255, 255};
+            bool valid = argc - i > 6;
+            for (int j = 0; valid && j < 6; j++)
+                valid = _parse_bounded_u32(argv[i+1+j], lo[j], hi[j], &v[j]);
+            if (!valid) {
+                fprintf(stderr, "Invalid --gnfs-sieve: expected Br Ba A Bmax rSlack aSlack within bounds\n");
+                return 2;
+            }
+            opts.gnfs_sieve.br = v[0];
+            opts.gnfs_sieve.ba = v[1];
+            opts.gnfs_sieve.sieve_a = (int32_t)v[2];
+            opts.gnfs_sieve.b_max = v[3];
+            opts.gnfs_sieve.r_slack = (uint8_t)v[4];
+            opts.gnfs_sieve.a_slack = (uint8_t)v[5];
+            opts.gnfs_sieve_configured = true;
+            i += 6;
         } else if (strcmp(argv[i], "--b1") == 0 && i + 1 < argc) {
             opts.ecm_b1 = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--curves") == 0 && i + 1 < argc) {
