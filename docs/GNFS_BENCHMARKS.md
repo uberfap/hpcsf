@@ -96,3 +96,54 @@ build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 -v 10000000001000000000023
 build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 -v 79228162514264337593543950335
 build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 -v 1329227995784915872903807060280344575
 ```
+
+## 2026-12-22: relation coverage and nominal row deficit (#16)
+
+The number of factor-base columns is not a rank test. A nontrivial
+nullspace can exist even when the number of relations is smaller than
+the number of columns. With the existing 80-bit regression and a
+600-line budget, the old early exit rejected 514 full relations / 541
+nominal columns; after removing it, singleton filtering retains a
+493x513 matrix, Lanczos yields 9 valid vectors, and CRT/Hensel verify
+mode recovers the original two prime factors. Local test suite: 24/24.
+The default sieve parameters are unchanged.
+
+The experimental CLI override follows the order Br, Ba, A (half-width),
+Bmax (last b line), rational slack, algebraic slack. Bounds are
+2..1500000 for both factor bases, 1..1000000 for A/Bmax, and 0..255
+for the two slacks (quarter-log2 units). Invalid values return exit 2.
+
+```bat
+build\hpcsf.exe --method gnfs --gnfs-sqrt verify --gnfs-sieve 1500 1500 32768 600 48 64 -t 4 -v 1000000000100000000002379
+```
+
+A bounded parameter sweep using the existing C GNFS entry point on the
+same MSVC/x64 host, four CRT workers, with algebraic slack 64:
+
+| Input | Br=Ba | A | Bmax | rSlack | Full / nominal columns | Filtered matrix | Result |
+|---|---:|---:|---:|---:|---:|---|---|
+| 64-bit diagnostic | 1500 | 32768 | 3000 | 48 | 358/496 | 301x411 | no valid dependency |
+| 96-bit diagnostic | 1500 | 32768 | 3000 | 48 | 4/524 | 0x0 | partial |
+| 96-bit diagnostic | 5000 | 32768 | 3000 | 64 | 147/1419 | 0x0 | partial |
+| 96-bit diagnostic | 12000 | 32768 | 3000 | 80 | 990/2951 | 0x0 | partial |
+| 120-bit fixture | 5000 | 32768 | 3000 | 64 | 196/1385 | 0x0 | partial |
+| 120-bit fixture | 12000 | 32768 | 3000 | 80 | 1641/2944 | 0x0 | partial |
+| 120-bit fixture | 12000 | 131072 | 5000 | 80 | 3072/2944 | 2834x2635 | 11 valid vectors, CRT capacity |
+| 120-bit fixture | 8000 | 262144 | 5000 | 80 | 2217/2089 | 2105x1947 | 35 valid vectors, CRT capacity |
+
+Fixtures: 64-bit 18446743979220271189; 96-bit 60000000000002300000000000021;
+120-bit 1000000000000000012000000000000000027 =
+1000000000000000003 * 1000000000000000009 (both prime, independently
+checked with the deterministic 64-bit Miller-Rabin bases).
+The 120-bit wide sweep reaches the matrix target within 1031 lines
+(3.64s collection in a single run), but all 11 dependencies reach the
+8192-bit CRT capacity; a smaller factor base reaches 35 vectors, also
+capacity limited. No successful 120-bit GNFS factorization claimed.
+The 96-bit wider-region attempt was stopped after 20s; the 120-bit
+6000-bound wider-region attempt was stopped after 15s.
+
+This locates the next bottleneck: coefficient reconstruction capacity
+and dependency size, not merely relation coverage. Further development
+should preserve exact polynomial certificates and the final square
+congruence, and compare any larger-capacity implementation against
+shorter dependencies/reduced algebraic products.

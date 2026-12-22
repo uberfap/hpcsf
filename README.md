@@ -71,3 +71,8 @@ Measured on deterministic true semiprimes (both factors verified prime, MSVC 202
 | 220 | `7.6826s` | `2.2254s` | 3.45× | `0.108s` (Block Lanczos) |
 | 240 | `60.2083s` | `11.0992s` | 5.42× | `0.343s` (Block Lanczos) |
 | 260 | *(near `uint8` limit)* | `45.9488s` | new | `0.619s` (Block Lanczos, 64/64) |
+
+For controlled GNFS experiments, `--gnfs-sieve Br Ba A Bmax rSlack aSlack`
+overrides the two smoothness bounds, sieve half-width, b-line budget and
+quarter-log2 threshold slacks. Default settings are unchanged. See
+[the benchmark audit](docs/GNFS_BENCHMARKS.md) for reproducible examples.

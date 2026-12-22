@@ -34,6 +34,17 @@ jobs:
         shell: cmd
         run: build\hpcsf.exe --method gnfs --gnfs-sqrt verify -t 4 1000000000100000000002379
 
+      - name: GNFS dependency with fewer relations than nominal columns
+        shell: cmd
+        run: build\hpcsf.exe --method gnfs --gnfs-sqrt verify --gnfs-sieve 1500 1500 32768 600 48 64 -t 4 1000000000100000000002379
+
+      - name: Reject invalid GNFS sieve parameters
+        shell: cmd
+        run: |
+          build\hpcsf.exe --method gnfs --gnfs-sieve 1500 1500 32768 600 256 64 1000000000100000000002379
+          if %errorlevel% neq 2 exit /b 1
+          exit /b 0
+
       - name: Run GPU probe
         shell: cmd
         run: build\hpcsf.exe --gpu-info
