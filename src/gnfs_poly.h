@@ -24,6 +24,10 @@ bool hpcsf_gnfs_poly_select_base_m(hpcsf_gnfs_poly *out,
                                    const hpcsf_value *n,
                                    int degree);
 
+/* Experimental cubic scoring. Baseline retained if no candidate scores better. */
+bool hpcsf_gnfs_poly_select_scored(hpcsf_gnfs_poly *out, const hpcsf_value *n,
+                                  int degree, int32_t A, uint32_t B, uint32_t ba,
+                                  double *before, double *after);
 /* Test irreducibility modulo a prime p (caller guarantees p is prime). */
 bool hpcsf_gnfs_poly_is_inert(const hpcsf_gnfs_poly *poly, uint32_t p);
 

@@ -87,3 +87,7 @@ build\wide\hpcsf.exe --method gnfs --gnfs-sqrt verify --gnfs-sieve 8000 8000 262
 The wider binary uses 256 limbs (16384 bits), versus 128 (8192 bits)
 by default. It increases storage for every bigint; it is not a substitute
 for reduced algebraic products or scalable reconstruction.
+
+Experimental `--gnfs-poly-score` compares bounded cubic base-m candidates
+using sampled log norms and simple-root contributions over small primes.
+The regular selector remains the default.
