@@ -191,3 +191,30 @@ fixture loses about 3% of full relations despite a better score and has
 fewer dependencies (2 vs 35). Do not enable this selector by default.
 Further score calibration, candidate pilot sieves and large-prime variants
 are needed for input-independent coverage.
+
+### Shortlist pilot experiment
+
+--gnfs-poly-pilot compares the original polynomial and up to three distinct
+better-scoring candidates using identical 128-line pilot sieves. It chooses
+the highest full-relation / nominal-column ratio (ties favor earlier
+candidates, including baseline). The main sieve restarts rather than
+reusing pilot relations, so the pilot adds overhead. The default and
+score-only paths remain available. On the same three fixtures:
+
+| Fixture | Baseline full | Score-only full | Pilot full | Pilot result |
+|---|---:|---:|---:|---|
+| Generic 120-bit | 118 | 388 | 480 | partial (0x0 filtered) |
+| Structured 120-bit | 2217 | 2153 | 2217 | verified, 35 vectors |
+| 80-bit regression | 514 | 513 | 516 | verified, 6 vectors |
+
+For the generic fixture the pilot coverages in order were 72/2048,
+200/1978, 251/2057, 131/1942; it selects candidate 2 (zero-based),
+f(x)=x^3+3933057*x^2+146082589*x+801161001964, m=1012755130439.
+The full run yields 480 relations / 2057 columns. Total 11.23s incl.
+3.33s pilots; baseline 8.09s and score-only 8.52s (single runs). This
+raises useful raw collection yield, not end-to-end factorization coverage.
+For the structured case, baseline wins the pilot tie and the known 120-bit
+verify result is preserved (14.22s incl. 3.67s pilots). The 80-bit pilot
+selected a different valid polynomial and verified both backends in
+1.38s incl. 0.54s pilots. No claim that this policy predicts every region
+or improves end-to-end time; it remains opt-in.

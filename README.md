@@ -91,3 +91,8 @@ for reduced algebraic products or scalable reconstruction.
 Experimental `--gnfs-poly-score` compares bounded cubic base-m candidates
 using sampled log norms and simple-root contributions over small primes.
 The regular selector remains the default.
+
+Experimental `--gnfs-poly-pilot` compares the original polynomial and up
+to three better-scoring candidates using 128-line pilot sieves (or the
+requested smaller line budget), choosing the highest full-relations /
+nominal-columns ratio. Pilot relations are discarded before the main sieve.

@@ -28,6 +28,7 @@ typedef struct {
     hpcsf_gnfs_sqrt_mode sqrt_mode; /* zero = automatic */
     unsigned sqrt_threads; /* 0 = one CRT worker */
     bool     scored_poly;  /* opt-in bounded cubic candidate scoring */
+    bool     pilot_poly;   /* opt-in shortlist pilot sieves */
 } hpcsf_gnfs_params;
 
 /* Run full GNFS pipeline: poly -> fb -> line sieve -> Block Lanczos -> sqrt.

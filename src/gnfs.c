@@ -4,6 +4,52 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Compare normalized relation coverage on identical short runs, not
+ * just the raw number of smooth relations (factor base sizes can differ).
+ * The pilot relations are deliberately discarded; the main sieve restarts. */
+static bool _select_pilot(hpcsf_gnfs_poly *out, const hpcsf_value *n,
+                          const hpcsf_prime_table *pt, const hpcsf_gnfs_params *cfg) {
+    enum { CAP = 4, PILOT_LINES = 128 };
+    hpcsf_gnfs_poly *candidates = calloc(CAP, sizeof(*candidates));
+    if (!candidates) return false;
+    double score[CAP];
+    uint32_t count = hpcsf_gnfs_poly_shortlist(candidates, score, CAP, n,
+        cfg->degree, cfg->sieve_a, cfg->b_max, cfg->ba);
+    uint32_t best = UINT32_MAX, best_rows = 0, best_cols = 1;
+    hpcsf_gnfs_sieve_params sp = {
+        cfg->sieve_a, cfg->b_max < PILOT_LINES ? cfg->b_max : PILOT_LINES,
+        UINT32_MAX, cfg->skip_p, cfg->r_slack, cfg->a_slack, false
+    };
+    double started = hpcsf_now_sec();
+    for (uint32_t i = 0; i < count; i++) {
+        if (!hpcsf_gnfs_sqrt_preflight(&candidates[i], pt, cfg->sqrt_mode, false)) continue;
+        hpcsf_gnfs_fb fb;
+        if (!hpcsf_gnfs_fb_build(&fb, &candidates[i], pt, cfg->br, cfg->ba, cfg->n_qc)) continue;
+        uint32_t cols = 1u + fb.rfb_len + fb.afb_len + fb.qcb_len;
+        hpcsf_gnfs_rel_set rs;
+        bool ok = hpcsf_gnfs_line_sieve(&rs, &candidates[i], &fb, &sp);
+        hpcsf_gnfs_fb_free(&fb);
+        if (!ok) continue;
+        uint32_t rows = rs.len;
+        hpcsf_gnfs_rel_set_free(&rs);
+        if (cfg->verbose) {
+            char m[HPCSF_MAX_BITS / 3 + 3];
+            printf("[GNFS pilot] candidate=%u m=%s score=%.3f coverage=%u/%u lines=%u\n",
+                   i, hpcsf_to_dec(&candidates[i].m, m, sizeof(m)), score[i], rows, cols, sp.b_max);
+        }
+        if (best == UINT32_MAX || (uint64_t)rows*best_cols > (uint64_t)best_rows*cols) {
+            best = i; best_rows = rows; best_cols = cols;
+        }
+    }
+    if (best != UINT32_MAX) {
+        *out = candidates[best];
+        if (cfg->verbose) printf("[GNFS pilot] selected=%u/%u time=%.3fs\n",
+             best, count, hpcsf_now_sec()-started);
+    }
+    free(candidates);
+    return best != UINT32_MAX;
+}
+
 bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
                        const hpcsf_value *n,
                        const hpcsf_prime_table *pt,
@@ -31,7 +77,9 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     /* 1. Polynomial selection */
     hpcsf_gnfs_poly poly;
     double score_before = 0.0, score_after = 0.0;
-    bool selected = cfg.scored_poly
+    bool selected = cfg.pilot_poly
+        ? _select_pilot(&poly, n, pt, &cfg)
+        : cfg.scored_poly
         ? hpcsf_gnfs_poly_select_scored(&poly, n, cfg.degree, cfg.sieve_a, cfg.b_max, cfg.ba, &score_before, &score_after)
         : hpcsf_gnfs_poly_select_base_m(&poly, n, cfg.degree);
     if (!selected) {
@@ -39,7 +87,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         return false;
     }
     if (cfg.verbose) {
-        if (cfg.scored_poly && poly.degree == 3 && hpcsf_bitlen(&poly.m) <= 64)
+        if (cfg.scored_poly && !cfg.pilot_poly && poly.degree == 3 && hpcsf_bitlen(&poly.m) <= 64)
             printf("[GNFS] cubic score (lower better): %.3f -> %.3f\n", score_before, score_after);
         char buf[HPCSF_MAX_BITS / 3 + 3];
         printf("[GNFS] poly degree=%d selected (verified f(m)==N), m=%s\n",
