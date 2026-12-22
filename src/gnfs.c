@@ -30,11 +30,17 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
 
     /* 1. Polynomial selection */
     hpcsf_gnfs_poly poly;
-    if (!hpcsf_gnfs_poly_select_base_m(&poly, n, cfg.degree)) {
+    double score_before = 0.0, score_after = 0.0;
+    bool selected = cfg.scored_poly
+        ? hpcsf_gnfs_poly_select_scored(&poly, n, cfg.degree, cfg.sieve_a, cfg.b_max, cfg.ba, &score_before, &score_after)
+        : hpcsf_gnfs_poly_select_base_m(&poly, n, cfg.degree);
+    if (!selected) {
         if (cfg.verbose) printf("[GNFS] no monic base-m candidate with an inert-prime witness\n");
         return false;
     }
     if (cfg.verbose) {
+        if (cfg.scored_poly && poly.degree == 3 && hpcsf_bitlen(&poly.m) <= 64)
+            printf("[GNFS] cubic score (lower better): %.3f -> %.3f\n", score_before, score_after);
         char buf[HPCSF_MAX_BITS / 3 + 3];
         printf("[GNFS] poly degree=%d selected (verified f(m)==N), m=%s\n",
                poly.degree, hpcsf_to_dec(&poly.m, buf, sizeof(buf)));

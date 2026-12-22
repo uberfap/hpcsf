@@ -160,3 +160,34 @@ in 10.91s (single local runs), with Hensel lift modulus 15655 bits.
 Both return 1000000000000000003 * 1000000000000000009. All 24 wide-build
 tests passed. This is a verified 120-bit fixture, not a general 120-bit
 coverage guarantee. The default 128-limb build is unchanged.
+
+## Experimental cubic scoring (2026-12-22)
+
+The opt-in --gnfs-poly-score option searches up to 4096 nearby cubics
+(2048 consecutive offsets and 2048 offsets at the square-root-of-m scale).
+It minimizes mean sampled log2|f(a/b)| over a fixed 16x8 grid for the
+requested sieve geometry, minus simple-root contributions for primes
+through min(Ba,43). The common homogeneous b^3 term can be omitted for
+comparison. All candidates retain exact f(m)=N, monicity and an inert
+witness. This is a relative size/root heuristic, not Murphy E; the
+baseline is retained as a candidate and the default is unchanged.
+
+A second balanced 120-bit fixture N=1038759580579673106522832327472281151
+(837291048632175119 * 1240619474287493329, both verified prime by
+deterministic 64-bit Miller-Rabin) at B=8000, A=262144, Bmax=1649,
+slacks 80/64, four workers, wide build, verify mode:
+
+| Fixture | Baseline full relations | Scored full relations | Score before/after | Result with scoring |
+|---|---:|---:|---|---|
+| Generic 120-bit | 118 | 388 | 48.144 / 39.729 | partial, 0x0 filtered |
+| Structured 120-bit | 2217 | 2153 | 31.455 / 31.159 | verified, 2 valid vectors |
+| 80-bit regression (600 lines; B=1500,A=32768,slacks 48/64) | 514 | 513 | 25.895 / 25.797 | verified, 30 valid vectors |
+
+The generic fixture's new coefficients are [389248200299,11294476722,6309404,1],
+with m=1012754338326. Its relation count improves 3.29x but still does not
+reach linear algebra; collection takes 8.46s vs 8.09s for the baseline
+(single runs, including approximate timing variation). The structured
+fixture loses about 3% of full relations despite a better score and has
+fewer dependencies (2 vs 35). Do not enable this selector by default.
+Further score calibration, candidate pilot sieves and large-prime variants
+are needed for input-independent coverage.

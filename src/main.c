@@ -28,6 +28,7 @@ typedef struct {
     uint32_t ecm_curves;
     hpcsf_gnfs_sqrt_mode gnfs_sqrt_mode;
     bool gnfs_sieve_configured;
+    bool gnfs_poly_score;
     hpcsf_gnfs_params gnfs_sieve;
 } CliOpts;
 
@@ -102,6 +103,7 @@ static bool _hpcsf_find_one_split(hpcsf_value *f, const hpcsf_value *n, const hp
             gp.r_slack = opts->gnfs_sieve.r_slack;
             gp.a_slack = opts->gnfs_sieve.a_slack;
         }
+        gp.scored_poly = opts->gnfs_poly_score;
         gp.verbose = opts->verbose;
         gp.sqrt_mode = opts->gnfs_sqrt_mode;
         gp.sqrt_threads = (unsigned)opts->threads;
@@ -521,6 +523,7 @@ static void _hpcsf_print_usage(void) {
     printf("  --no-gpu                 Disable OpenCL GPU ECM acceleration\n");
     printf("  --method <m>             auto | rho | ecm | siqs | gnfs | gpu-ecm\n");
     printf("  --gnfs-sqrt <mode>      auto | crt | hensel | verify\n");
+    printf("  --gnfs-poly-score         Experimental cubic size/root scoring\n");
     printf("  --gnfs-sieve <Br> <Ba> <A> <Bmax> <rSlack> <aSlack>\n");
     printf("                            Explicit experimental line-sieve parameters\n");
     printf("  --b1 <val>               ECM Stage 1 bound override\n");
@@ -583,6 +586,8 @@ int main(int argc, char **argv) {
             else if (strcmp(mode, "hensel") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_HENSEL;
             else if (strcmp(mode, "verify") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_VERIFY;
             else { fprintf(stderr, "Unknown GNFS square-root mode: %s\n", mode); return 2; }
+        } else if (strcmp(argv[i], "--gnfs-poly-score") == 0) {
+            opts.gnfs_poly_score = true;
         } else if (strcmp(argv[i], "--gnfs-sieve") == 0) {
             uint32_t v[6];
             const uint32_t lo[6] = {2, 2, 1, 1, 0, 0};

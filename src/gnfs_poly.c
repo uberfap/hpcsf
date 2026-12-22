@@ -2,6 +2,7 @@
 #include "modmath.h"
 #include "gnfs_field.h"
 #include <string.h>
+#include <math.h>
 
 /* Compute floor(n^(1/d)) via integer Newton's method.
  * Uses only hpcsf_value ops from bigint.h. */
@@ -156,6 +157,66 @@ bool hpcsf_gnfs_poly_select_base_m(hpcsf_gnfs_poly *out,
     return false; /* No supported candidate, not a proof N is prime. */
 }
 
+/* Mean log norm on a fixed grid, discounted by simple-root small-prime
+ * contributions. This is a relative size/root heuristic, not Murphy E.
+ * For primitive pairs a simple root contributes p/(p^2-1) expected
+ * p-adic valuation. The common homogeneous b^3 term can be omitted. */
+static double _cubic_score(const hpcsf_gnfs_poly *f, int32_t A, uint32_t B,
+                           uint32_t ba) {
+    uint64_t c[4];
+    for (int i = 0; i < 4; i++) c[i] = hpcsf_to_u64(&f->coeff[i]);
+    double total = 0.0;
+    for (int i = 0; i < 16; i++) for (int j = 0; j < 8; j++) {
+        double a = (double)A * (2*i - 15) / 16.0;
+        double b = (double)B * (j + 0.5) / 8.0;
+        double x = a / b;
+        double z = fabs(((x + (double)c[2])*x + (double)c[1])*x + (double)c[0]);
+        total += log2(z > 1.0 ? z : 1.0);
+    }
+    static const uint32_t primes[] = {2,3,5,7,11,13,17,19,23,29,31,37,41,43};
+    double correction = 0.0;
+    for (size_t i = 0; i < sizeof(primes)/sizeof(primes[0]); i++) {
+        uint32_t p = primes[i];
+        if (p > ba) break;
+        unsigned roots = 0;
+        uint64_t a = c[0] % p, b = c[1] % p, t = c[2] % p;
+        for (uint32_t x = 0; x < p; x++) {
+            if ((((x+t)*x+b)*x+a) % p == 0 &&
+                ((3ULL*x+2*t)*x+b) % p != 0) roots++;
+        }
+        correction += ((double)roots - 1.0)*log2((double)p)*p/((double)p*p-1.0);
+    }
+    return total / 128.0 - correction;
+}
+
+bool hpcsf_gnfs_poly_select_scored(hpcsf_gnfs_poly *out, const hpcsf_value *n,
+                                  int degree, int32_t A, uint32_t B, uint32_t ba,
+                                  double *before, double *after) {
+    if (!before || !after || A <= 0 || !B || !ba) return false;
+    *before = *after = 0.0;
+    if (!hpcsf_gnfs_poly_select_base_m(out, n, degree)) return false;
+    /* Other degrees and wider bases retain the baseline selector. */
+    if (out->degree != 3 || hpcsf_bitlen(&out->m) > 64) return true;
+    *before = *after = _cubic_score(out, A, B, ba);
+    hpcsf_value m, cand_m, root;
+    if (!_hpcsf_iroot_floor(&m, n, 3) || hpcsf_bitlen(&m) > 64 ||
+        !_hpcsf_iroot_floor(&root, &m, 2)) return true;
+    uint64_t base = hpcsf_to_u64(&m), step = hpcsf_to_u64(&root);
+    for (uint32_t i = 0; i < 4096; i++) {
+        uint64_t offset = i < 2048 ? i : step * (i-2048) / 512;
+        if (offset >= base || base-offset < 2) continue;
+        hpcsf_set_u64(&cand_m, base-offset);
+        hpcsf_gnfs_poly candidate;
+        if (!_base_m_candidate(&candidate, n, &cand_m, 3)) continue;
+        double score = _cubic_score(&candidate, A, B, ba);
+        if (score < *after) {
+            *after = score;
+            *out = candidate;
+        }
+    }
+    return true;
+}
+
 bool hpcsf_gnfs_poly_verify(const hpcsf_gnfs_poly *poly,
                             const hpcsf_value *n) {
     if (!poly || !n || poly->degree < 1 || poly->degree > HPCSF_GNFS_MAX_DEG) {
@@ -241,5 +302,13 @@ bool hpcsf_gnfs_poly_selftest(void) {
         if (!hpcsf_gnfs_poly_select_base_m(&poly, &n, 3) ||
             !hpcsf_gnfs_poly_verify(&poly, &n) || !_has_inert_witness(&poly)) return false;
     }
+    /* Scored selection must preserve the arithmetic contract and improve
+     * the fixed-grid objective on this previously poor generic fixture. */
+    hpcsf_value n;
+    double before, after;
+    if (!hpcsf_from_str(&n, "1038759580579673106522832327472281151") ||
+        !hpcsf_gnfs_poly_select_scored(&poly, &n, 3, 262144, 1649, 8000, &before, &after) ||
+        !hpcsf_gnfs_poly_verify(&poly, &n) || !_has_inert_witness(&poly) ||
+        !(before - after > 5.0)) return false;
     return true;
 }
