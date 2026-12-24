@@ -101,3 +101,9 @@ Experimental `--gnfs-rational-lp` accepts a prime rational cofactor up
 to 16*Br when the algebraic norm is fully smooth. Distinct cofactors
 become additional rational parity columns before singleton filtering;
 exact square-root checks include those primes. Default behavior is unchanged.
+
+Experimental `--gnfs-algebraic-lp` accepts a prime algebraic cofactor up
+to 16*Ba with a simple root `r = a/b mod p` (`f(r) == 0`, `f'(r) != 0`).
+Distinct `(p, r)` ideals become additional algebraic parity columns before
+singleton filtering and can be combined with `--gnfs-rational-lp`. Default
+behavior is unchanged.

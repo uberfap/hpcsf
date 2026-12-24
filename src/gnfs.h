@@ -30,6 +30,7 @@ typedef struct {
     bool     scored_poly;  /* opt-in bounded cubic candidate scoring */
     bool     pilot_poly;   /* opt-in shortlist pilot sieves */
     bool     rational_lp; /* opt-in, bound 16*Br */
+    bool     algebraic_lp; /* opt-in, bound 16*Ba */
 } hpcsf_gnfs_params;
 
 /* Run full GNFS pipeline: poly -> fb -> line sieve -> Block Lanczos -> sqrt.

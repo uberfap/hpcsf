@@ -31,6 +31,7 @@ typedef struct {
     bool gnfs_poly_score;
     bool gnfs_poly_pilot;
     bool gnfs_rational_lp;
+    bool gnfs_algebraic_lp;
     hpcsf_gnfs_params gnfs_sieve;
 } CliOpts;
 
@@ -108,6 +109,7 @@ static bool _hpcsf_find_one_split(hpcsf_value *f, const hpcsf_value *n, const hp
         gp.scored_poly = opts->gnfs_poly_score;
         gp.pilot_poly = opts->gnfs_poly_pilot;
         gp.rational_lp = opts->gnfs_rational_lp;
+        gp.algebraic_lp = opts->gnfs_algebraic_lp;
         gp.verbose = opts->verbose;
         gp.sqrt_mode = opts->gnfs_sqrt_mode;
         gp.sqrt_threads = (unsigned)opts->threads;
@@ -527,6 +529,7 @@ static void _hpcsf_print_usage(void) {
     printf("  --no-gpu                 Disable OpenCL GPU ECM acceleration\n");
     printf("  --method <m>             auto | rho | ecm | siqs | gnfs | gpu-ecm\n");
     printf("  --gnfs-sqrt <mode>      auto | crt | hensel | verify\n");
+    printf("  --gnfs-algebraic-lp       Experimental algebraic single large prime (16*Ba)\n");
     printf("  --gnfs-rational-lp        Experimental rational single large prime (16*Br)\n");
     printf("  --gnfs-poly-pilot         Experimental shortlist pilot sieves\n");
     printf("  --gnfs-poly-score         Experimental cubic size/root scoring\n");
@@ -592,6 +595,8 @@ int main(int argc, char **argv) {
             else if (strcmp(mode, "hensel") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_HENSEL;
             else if (strcmp(mode, "verify") == 0) opts.gnfs_sqrt_mode = HPCSF_GNFS_SQRT_VERIFY;
             else { fprintf(stderr, "Unknown GNFS square-root mode: %s\n", mode); return 2; }
+        } else if (strcmp(argv[i], "--gnfs-algebraic-lp") == 0) {
+            opts.gnfs_algebraic_lp = true;
         } else if (strcmp(argv[i], "--gnfs-rational-lp") == 0) {
             opts.gnfs_rational_lp = true;
         } else if (strcmp(argv[i], "--gnfs-poly-pilot") == 0) {

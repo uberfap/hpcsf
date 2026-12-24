@@ -19,7 +19,8 @@ static bool _select_pilot(hpcsf_gnfs_poly *out, const hpcsf_value *n,
     hpcsf_gnfs_sieve_params sp = {
         cfg->sieve_a, cfg->b_max < PILOT_LINES ? cfg->b_max : PILOT_LINES,
         UINT32_MAX, cfg->skip_p, cfg->r_slack, cfg->a_slack, false,
-        cfg->rational_lp && cfg->br <= 1500000u ? cfg->br*16u : 0
+        cfg->rational_lp && cfg->br <= 1500000u ? cfg->br*16u : 0,
+        cfg->algebraic_lp && cfg->ba <= 1500000u ? cfg->ba*16u : 0
     };
     double started = hpcsf_now_sec();
     for (uint32_t i = 0; i < count; i++) {
@@ -31,7 +32,8 @@ static bool _select_pilot(hpcsf_gnfs_poly *out, const hpcsf_value *n,
         bool ok = hpcsf_gnfs_line_sieve(&rs, &candidates[i], &fb, &sp);
         hpcsf_gnfs_fb_free(&fb);
         if (!ok) continue;
-        uint32_t rows = rs.len-rs.lp_distinct;
+        uint64_t lp_cols = (uint64_t)rs.lp_distinct + (uint64_t)rs.alp_distinct;
+        uint32_t rows = (uint64_t)rs.len > lp_cols ? (uint32_t)((uint64_t)rs.len - lp_cols) : 0u;
         hpcsf_gnfs_rel_set_free(&rs);
         if (cfg->verbose) {
             char m[HPCSF_MAX_BITS / 3 + 3];
@@ -115,6 +117,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
 
     /* 3. Line sieving */
     hpcsf_gnfs_sieve_params sp;
+    memset(&sp, 0, sizeof(sp));
     sp.sieve_a = cfg.sieve_a;
     sp.b_max = cfg.b_max;
     sp.target_rels = target_rels;
@@ -123,6 +126,7 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
     sp.a_slack = cfg.a_slack;
     sp.verbose = cfg.verbose;
     sp.rational_lp_bound = cfg.rational_lp && cfg.br <= 1500000u ? cfg.br*16u : 0;
+    sp.algebraic_lp_bound = cfg.algebraic_lp && cfg.ba <= 1500000u ? cfg.ba*16u : 0;
 
     double sieve_started = hpcsf_now_sec();
     hpcsf_gnfs_rel_set rs;
@@ -131,7 +135,8 @@ bool hpcsf_gnfs_factor(hpcsf_value *factor_out,
         return false;
     }
     if (cfg.verbose) printf("[GNFS] Relation collection time=%.6fs\n", hpcsf_now_sec() - sieve_started);
-    if (!hpcsf_gnfs_promote_rational_lps(&rs, &fb, &poly)) {
+    if (!hpcsf_gnfs_promote_rational_lps(&rs, &fb, &poly) ||
+        !hpcsf_gnfs_promote_algebraic_lps(&rs, &fb, &poly)) {
         hpcsf_gnfs_rel_set_free(&rs);
         hpcsf_gnfs_fb_free(&fb);
         return false;
