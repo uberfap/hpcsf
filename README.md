@@ -96,3 +96,8 @@ Experimental `--gnfs-poly-pilot` compares the original polynomial and up
 to three better-scoring candidates using 128-line pilot sieves (or the
 requested smaller line budget), choosing the highest full-relations /
 nominal-columns ratio. Pilot relations are discarded before the main sieve.
+
+Experimental `--gnfs-rational-lp` accepts a prime rational cofactor up
+to 16*Br when the algebraic norm is fully smooth. Distinct cofactors
+become additional rational parity columns before singleton filtering;
+exact square-root checks include those primes. Default behavior is unchanged.

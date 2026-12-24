@@ -218,3 +218,30 @@ verify result is preserved (14.22s incl. 3.67s pilots). The 80-bit pilot
 selected a different valid polynomial and verified both backends in
 1.38s incl. 0.54s pilots. No claim that this policy predicts every region
 or improves end-to-end time; it remains opt-in.
+
+### Rational single-large-prime experiment
+
+--gnfs-rational-lp accepts prime residuals above the largest rational base
+prime and at most 16*Br, with fully smooth algebraic norm. Pending primes
+are sorted and appended as ordinary rational parity columns; unmatched
+rows are eliminated by the existing singleton filter. The collection
+target counts full rows plus partial rows minus distinct new columns,
+so a new unmatched prime cannot advance the target. The pilot also counts
+net rows; thresholds are unchanged. Existing rational exponent recomputation
+and final square checks apply to the expanded base.
+
+| Fixture | Pilot-only full/net | With LP full | Partial rows | Distinct LP | Net rows | Result |
+|---|---:|---:|---:|---:|---:|---|
+| Generic 120-bit | 480 | 480 | 1446 | 1301 | 625 | partial, 0x0 filtered |
+| Structured 120-bit | 2217 | 1350 | 3966 | 3099 | 2217 | verified, 36 vectors |
+| 80-bit | 516 | 516 | 246 | 151 | 611 | verified, 32 vectors |
+
+Structured 120-bit collection meets the target in 324 lines (vs 1649);
+a different pilot candidate wins and the enlarged matrix has 2790x2628
+after filtering. CRT/Hensel verification passes; total 16.99s vs 14.22s
+with pilots alone (single runs). The generic case retains 625 net rows
+vs 480 and still filters to zero, total 14.97s. The 80-bit case produces
+a 667x592 matrix and verifies. Thus the feature boosts coverage but not
+necessarily end-to-end speed, and stays opt-in. Larger algebraic residuals
+are still rejected, a separate future variant requiring root-specific
+large-prime ideal identities.
